@@ -1,0 +1,55 @@
+import { type NativeReceipt } from './native-supervision-protocol.ts';
+export interface NativeInvocation {
+    taskId: string;
+    attemptId: string;
+    parentSessionId: string;
+    rootId: string;
+    assistantId: string;
+    callId: string;
+    childSessionId?: string;
+    agent: string;
+    title: string;
+    baselineId?: string;
+    submission: 'prepared' | 'submitting' | 'accepted' | 'unknown';
+    jobSeen: boolean;
+    settled: boolean;
+    joinedTo?: string;
+    commands?: {
+        callId: string;
+        executionId?: string;
+        stopped: boolean;
+    }[];
+    outcome?: 'completed' | 'failed';
+    resultId?: string;
+    cancellation?: 'none' | 'requested' | 'acknowledged' | 'unknown';
+    progressHash?: string;
+    progressWall?: number;
+}
+export interface NativeAlert {
+    receipt: NativeReceipt;
+    health: string;
+    state: 'prepared' | 'submitting' | 'submitted' | 'unknown' | 'observed' | 'handled' | 'dropped';
+    handledBy?: string;
+    inspectedBy?: string;
+    resolved?: boolean;
+}
+interface State {
+    schemaVersion: 1;
+    invocations: NativeInvocation[];
+    alerts: NativeAlert[];
+}
+/** The only writer of durable native ownership/outbox state. All commits are serialized. */
+export declare class NativeLedger {
+    readonly directory: string;
+    readonly integrationId: string;
+    private state;
+    private tail;
+    private readonly codec;
+    private readonly receipts;
+    private constructor();
+    static load(privateDirectory: string, integrationId: string, key: string): Promise<NativeLedger>;
+    snapshot(): State;
+    update<T>(change: (state: State) => T): Promise<T>;
+    receipt(receipt: NativeReceipt): Promise<void>;
+}
+export {};
