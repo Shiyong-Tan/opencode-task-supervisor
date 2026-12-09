@@ -1,6 +1,6 @@
 # OpenCode Task Supervisor
 
-## Native subagent supervision (0.1.19)
+## Native subagent supervision (0.1.20)
 
 On capable OpenCode runtimes, keep using the native `subagent` tool. Supervisor
 automatically records the original prompt, parent tool call, child and attempt
