@@ -20,6 +20,23 @@ export class Registry {
     return task;
   }
   all(): Task[] { return [...this.tasks.values()]; }
+  adoptNative(value: { taskId: string; attemptId: string; parentSessionId: string; childSessionId: string;
+    rootId: string; assistantId: string; callId: string; title: string; agent: string; settled?: boolean }): Task {
+    const existing = this.tasks.get(value.taskId);
+    if (existing) {
+      if (!this.current(value) || existing.native?.rootId !== value.rootId || existing.native.callId !== value.callId || existing.native.assistantId !== value.assistantId)
+        throw new Error('Native ownership conflict');
+      return existing;
+    }
+    if (this.all().some(t => t.childSessionId === value.childSessionId && t.phase !== 'terminal')) throw new Error('Native child already owned');
+    const task = this.register(value.parentSessionId, value.taskId);
+    task.attemptId = value.attemptId; task.childSessionId = value.childSessionId;
+    this.children.add(value.childSessionId);
+    task.native = { rootId: value.rootId, assistantId: value.assistantId, callId: value.callId };
+    task.agent = value.agent; task.title = value.title; task.dispatch = 'accepted'; task.phase = 'active';
+    if(value.settled){task.phase='terminal';task.health='ended';}
+    return task;
+  }
   current(id: Identity): Task | undefined {
     const task = this.tasks.get(id.taskId);
     return task && task.attemptId === id.attemptId && task.parentSessionId === id.parentSessionId &&

@@ -12,6 +12,7 @@ export class Supervisor {
   private readonly observations = new Map<string, Promise<void>>();
   private readonly failures = new Map<string, { attemptId: string; eventId: string; name: string }>();
   processEvidence?: (id: Identity) => { process: Snapshot['process']; processActivity?: string; pending: boolean; permission: boolean; stopped?: boolean; reviewNeeded?: boolean } | undefined;
+  nativeObservation?: (task: Task, snapshot: Snapshot, signal: AbortSignal) => Promise<void>;
   constructor(readonly api: Api, readonly clock: Clock, readonly requestMs = 5000, staleMs = 300_000) {
     this.registry = new Registry(clock, staleMs);
   }
@@ -68,6 +69,8 @@ export class Supervisor {
           snapshot.terminal = 'failed';
           snapshot.result = { messageId: '', text: '', outcome: 'failed', error: failure.name, sourceEventId: failure.eventId };
         }
+        if (task.native) await bounded(this.clock, timeout, signal => this.nativeObservation ? this.nativeObservation(task, snapshot, signal)
+          : Promise.reject(new Error('Native lifecycle observer unavailable')));
         this.registry.apply(id, snapshot);
       } catch (error) { this.registry.queryFailed(id, String(error)); }
     })().finally(() => this.observations.delete(taskId));
@@ -169,7 +172,7 @@ export class Supervisor {
   }
   async tick(): Promise<void> {
     // Bounded concurrency avoids a failed child starving all others.
-    const tasks = this.registry.all();
+    const tasks = this.registry.all().filter(task => !task.native);
     for (let offset = 0; offset < tasks.length; offset += 4)
       await Promise.all(tasks.slice(offset, offset + 4).map(task => this.observe(task.taskId, task.parentSessionId)));
   }

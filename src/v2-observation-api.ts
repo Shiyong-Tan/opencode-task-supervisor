@@ -15,7 +15,7 @@ function list(value: unknown): unknown[] {
 
 /** Retriable only for read-only pagination, never for a mutation response. */
 export class V2ResponseBoundError extends Error {
-  constructor(readonly method: 'GET' | 'POST', path: string) {
+  constructor(readonly method: 'GET' | 'POST' | 'DELETE', path: string) {
     const route = path.split('?')[0]!.replace(/ses_[A-Za-z0-9_-]+/g, ':session').replace(/msg_[A-Za-z0-9_-]+/g, ':message');
     super(`V2 monitoring response bound exceeded (${method} ${route}; 8 MiB)`);
   }
@@ -35,7 +35,7 @@ export class V2ObservationApi {
     signal.throwIfAborted();
     if (!this.options.isCurrent()) throw new Error('V2 service generation superseded');
   }
-  protected async request(path: string, signal: AbortSignal, method: 'GET' | 'POST' = 'GET', body?: unknown, timeoutMs = 5000): Promise<unknown> {
+  protected async request(path: string, signal: AbortSignal, method: 'GET' | 'POST' | 'DELETE' = 'GET', body?: unknown, timeoutMs = 5000): Promise<unknown> {
     this.current(signal);
     if (!path.startsWith('/api/') || path.includes('#') || new URL(path, this.origin).origin !== this.origin) throw new Error('Invalid V2 request scope');
     const bound = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);

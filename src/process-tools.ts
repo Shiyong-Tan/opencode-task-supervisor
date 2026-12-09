@@ -22,7 +22,8 @@ On Linux/WSL, tracking covers a newly created process group using /proc identity
 
 /** Only this module installs normal-mode process evidence; laboratory mode stays separate. */
 export async function processTools(supervisor: Supervisor, directory: string,
-  factory?: (id: string) => JobTransport) {
+  factory?: (id: string) => JobTransport,
+  beforeStart?: (sessionId: string, callId: string, signal: AbortSignal) => Promise<void>) {
   const workspace = await realpath(directory);
   const linux = process.platform === 'linux';
   const helper = fileURLToPath(new URL(linux ? '../dist/linux-process-host.js' : '../dist/native/JobHost.exe', import.meta.url));
@@ -88,7 +89,7 @@ export async function processTools(supervisor: Supervisor, directory: string,
             // A dedicated exact-command permission avoids pretending to implement the native shell parser.
             await ctx.ask({ permission: 'supervisor_run', patterns: [JSON.stringify({ executable, args: args.args, cwd, ...(env ? { env } : {}) })], always: [],
               metadata: { executable, args: args.args, cwd, environmentKeys: Object.keys(env ?? {}), scope: 'Launch this command and observe its owned processes; Linux coverage is its process group, not containment. No termination or retry' } });
-          }, ctx.abort);
+          }, ctx.abort,beforeStart?()=>beforeStart(ctx.sessionID,invocation.callId,ctx.abort):undefined);
           return JSON.stringify(value);
         },
       }),

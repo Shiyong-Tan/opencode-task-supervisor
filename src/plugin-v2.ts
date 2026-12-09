@@ -7,6 +7,7 @@ import { processTools, processGuidance } from './process-tools.ts';
 import { supportsProcessTracking, untrackedProcessGuidance } from './platform-capabilities.ts';
 import { prepareNormalPlugin } from './normal-plugin.ts';
 import legacyPlugin from './plugin.ts';
+import type { NativeEditor, NativeSessionPort } from './native-supervision.ts';
 
 interface Registration { dispose(): Promise<void> }
 interface NativeToolContext { sessionID: string; messageID: string; id: string; agent: string; signal: AbortSignal; progress(value: Record<string, unknown>): Promise<void> }
@@ -14,7 +15,8 @@ interface NativeTool { name: string; description: string; input: unknown; option
   execute(input: unknown, context: NativeToolContext): Promise<{ content: string; metadata?: Record<string, unknown> }> }
 interface NativeContext {
   app: { version: string }; location: { directory: string }; options: Record<string, unknown>;
-  tool: { transform(callback: (editor: { add(tool: NativeTool): void }) => void): Promise<Registration> };
+  tool: { transform(callback: (editor: NativeEditor) => void): Promise<Registration>; hook?: unknown };
+  session?: Pick<NativeSessionPort,'synthetic'>;
   event?: { subscribe(options: { signal: AbortSignal }): AsyncIterable<unknown> };
 }
 // OpenCode may dispose/recreate a location within the same service process.
@@ -50,13 +52,28 @@ export default {
       { ...process.env, OPENCODE_GUI_SUPERVISOR_BINDING: bootstrap });
     serviceBootstrap = bootstrap;
     const runtime = await acquireNativeRuntime(normal, directory, origin, authorization, context.app.version);
-    const { api, supervisor, tracked, todos } = runtime;
+    const { api, supervisor, native, tracked, todos } = runtime;
+    // Probe behavior rather than pinning a release. No native dispatch replacement
+    // is installed on old hosts lacking the complete monitoring/inbox surface.
+    let nativeMode=false;
+    let releaseNative:(()=>void)|undefined;
+    if(typeof context.tool.hook==='function'&&typeof context.session?.synthetic==='function'&&context.event){
+      try{releaseNative=await native.enable({synthetic:input=>context.session!.synthetic(input),inbox:{cancel:input=>native.api.cancelInbox(input.sessionID,input.inboxID)}});nativeMode=true;}catch(error){
+        console.error(JSON.stringify({source:'OpenCodeTaskSupervisor',kind:'native-supervision-unavailable',error:String(error)}));
+      }
+    }
     const taskSchema = { taskId: { type: 'string', minLength: 1 } };
     const modeSchema = { type: 'string', enum: ['until_attention', 'checkpoint'], default: 'until_attention' };
     const schema = (properties: Record<string, unknown>, required: string[] = ['taskId']) => ({ type: 'object', properties, required, additionalProperties: false });
     const definitions: NativeTool[] = [];
     const add = (name: string, description: string, input: unknown, execute: (input: Record<string, unknown>, ctx: NativeToolContext) => Promise<unknown>) =>
       definitions.push({ name, description, input, options: { codemode: false }, execute: async (value, ctx) => ({ content: JSON.stringify(await execute(record(value), ctx)) }) });
+    if(nativeMode){
+      add('supervisor_native_status','Read owned native subagent status, task IDs, original prompt ownership, health and results without sending a child prompt. Healthy monitoring is internal; do not poll this tool. Optional taskId selects one task.',
+        schema({taskId:{type:'string',minLength:1}},[]),async(input,ctx)=>native.status(ctx.sessionID,typeof input.taskId==='string'?input.taskId:undefined,ctx.messageID));
+      add('supervisor_native_ack','Acknowledge an exception only after inspecting its current task/process evidence. Must run in the execution of that exact queued alert; unrelated prompts cannot acknowledge it.',
+        schema({alertId:{type:'string',minLength:1}},['alertId']),async(input,ctx)=>native.acknowledge(ctx.sessionID,String(input.alertId),ctx.messageID));
+    }
     const todoItem = { type: 'object', additionalProperties: false, required: ['id', 'content', 'status', 'priority'], properties: {
       id: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,80}$' }, content: { type: 'string', minLength: 1, maxLength: 500 },
       status: { enum: ['pending', 'in_progress', 'completed'] }, priority: { enum: ['high', 'medium', 'low'] } } };
@@ -100,22 +117,34 @@ export default {
       schema({ ...taskSchema, mode: modeSchema, waitMs: { type: 'number', minimum: 1000, maximum: 120000 } }), async (input, ctx) => supervisor.waitForDecision(taskId(input), ctx.sessionID, waitMs(input), ctx.signal, waitMode(input.mode)));
     add('supervisor_result', 'Read the owned child result without redispatching.', schema(taskSchema), async (input, ctx) => supervisor.result(taskId(input), ctx.sessionID));
     add('supervisor_cancel', 'Request child interruption. Acknowledgement does not prove tool/process termination; verify stop evidence before replacement.', schema(taskSchema),
-      async (input, ctx) => supervisor.cancel(taskId(input), ctx.sessionID, ctx.signal));
+      async (input, ctx) => supervisor.registry.get(taskId(input),ctx.sessionID).native
+        ? native.cancel(ctx.sessionID,taskId(input),ctx.signal) : supervisor.cancel(taskId(input), ctx.sessionID, ctx.signal));
     for (const [name, definition] of Object.entries(tracked?.tools ?? {})) {
       const legacy = definition as ToolDefinition;
       definitions.push({ name, description: legacy.description, input: tool.schema.object(legacy.args), options: { codemode: false }, execute: async (input, ctx) => {
         const args = record(input);
+        if(name==='supervisor_run'&&!nativeMode&&supervisor.registry.all().some(t=>t.native&&t.childSessionId===ctx.sessionID&&t.phase!=='terminal'))
+          throw Error('Native supervision capabilities unavailable; no managed command was launched');
         tracked!.before({ tool: name, sessionID: ctx.sessionID, callID: ctx.id }, { args });
         const legacyContext: ToolContext = { sessionID: ctx.sessionID, messageID: ctx.messageID, agent: ctx.agent, directory, worktree: directory, abort: ctx.signal,
           metadata: value => { void ctx.progress(value).catch(() => undefined); },
           ask: value => api.ask(ctx, value.permission, value.patterns, value.metadata) };
         const result = await legacy.execute(args, legacyContext);
+        if(nativeMode)await native.executionEvidence(tracked!.executions.all());
         return typeof result === 'string' ? { content: result } : { content: result.output, metadata: result.metadata };
       } });
     }
     let registration: Registration;
-    try { registration = await context.tool.transform(editor => { for (const definition of definitions) editor.add(definition); }); }
-    catch (error) { await runtime.release(); throw error; }
+    try { registration = await context.tool.transform(editor => {
+      if(nativeMode){
+        const original=editor.get?.('subagent');
+        if(!original||!editor.update)throw Error('Native subagent transform capability unavailable');
+        editor.update('subagent',tool=>{tool.execute=native.wrap(original.execute);
+          tool.description+='\nSupervisor automatically tracks this native invocation; no supervisor_register or separate Supervisor dispatch is needed. Keep the native child session ID for followups. Healthy monitoring is internal; use supervisor_native_status only to inspect specific evidence or a queued exception. Native completion notifications own result delivery.';});
+      }
+      for (const definition of definitions)if(!nativeMode||!['supervisor_register','supervisor_dispatch'].includes(definition.name))editor.add(definition);
+    }); }
+    catch (error) { releaseNative?.(); await runtime.release(); throw error; }
     const stream = new AbortController();
     const activity = (async () => {
       if (!context.event) return;
@@ -124,6 +153,7 @@ export default {
           api.activityStreamAvailable(true);
           for await (const raw of context.event.subscribe({ signal: stream.signal })) {
             const event = record(raw), data = record(event.data);
+            if(nativeMode)await native.event(event);
             if (supervisor.registry.all().some(task => task.childSessionId === data.sessionID && task.phase !== 'terminal')) api.recordLive(event);
           }
         } catch { /* Fresh history still settles completed runs; a missing live stream is unknown progress. */ }
@@ -132,7 +162,7 @@ export default {
         await clock.sleep(1000, stream.signal).catch(() => undefined);
       }
     })();
-    return async () => { disposed = true; stream.abort();
+    return async () => { disposed = true; stream.abort();releaseNative?.();
       await Promise.allSettled([activity, registration.dispose()]);
       await runtime.release();
     };

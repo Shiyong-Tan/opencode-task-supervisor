@@ -1,0 +1,288 @@
+import { randomUUID, randomBytes,createHash } from 'node:crypto';
+import { NativeLedger, type NativeInvocation, type NativeAlert } from './native-ledger.ts';
+import { NativeTaskApi } from './native-task-api.ts';
+import type { Supervisor } from './supervisor.ts';
+import type { Snapshot, Task } from './types.ts';
+import type { NativeReceipt } from './native-supervision-protocol.ts';
+import type { Execution } from './executions.ts';
+
+export interface NativeCall { sessionID:string; messageID:string; id:string; agent:string; signal:AbortSignal; progress(value:Record<string,unknown>):Promise<void> }
+export interface NativeResult { content:string; metadata?:Record<string,unknown> }
+export interface NativeTool { name:string; description:string; input:unknown; options:{codemode:false;permission?:string};execute(input:unknown,ctx:NativeCall):Promise<NativeResult> }
+export interface NativeEditor { add(tool:NativeTool):void; get?(id:string):NativeTool|undefined; update?(id:string,fn:(tool:NativeTool)=>void):void }
+export interface NativeSessionPort {
+  synthetic(input:{sessionID:string;id:string;text:string;description:string;metadata:Record<string,unknown>;delivery:'queue'}):Promise<unknown>;
+  inbox:{cancel(input:{sessionID:string;inboxID:string}):Promise<void>};
+}
+const object=(v:unknown):Record<string,unknown>=>{if(!v||typeof v!=='object'||Array.isArray(v))throw Error('Invalid native supervision input');return v as Record<string,unknown>;};
+const same=(t:NativeInvocation,c:NativeCall)=>t.parentSessionId===c.sessionID&&t.assistantId===c.messageID&&t.callId===c.id;
+const alertHealth=(t:Task)=>['suspected_stall','unreachable','cancel_unknown'].includes(t.health);
+
+/** Native invocation/outbox owner. The wrapped tool still owns all dispatch and permissions. */
+export class NativeSupervision {
+  private nextRead=0;
+  private enabled=false;
+  private readonly dirty=new Set<string>();
+  private port?:NativeSessionPort;
+  private disposed=false;
+  private readonly ports=new Set<NativeSessionPort>();
+  private readonly calls=new Map<string,Promise<NativeResult>>();
+  private readonly lastRead=new Map<string,number>();
+  private capability?:Promise<void>;
+  private readonly wrapped=new WeakSet<NativeTool['execute']>();
+  constructor(readonly ledger:NativeLedger,readonly api:NativeTaskApi,readonly supervisor:Supervisor){
+    for(const t of ledger.snapshot().invocations)if(t.childSessionId&&!t.joinedTo){const task=supervisor.registry.adoptNative({...t,childSessionId:t.childSessionId});if(t.outcome)task.outcome=t.outcome;
+      if(task.phase!=='terminal'){task.health='unreachable';task.reason='Restored native task awaits fresh lifecycle and process observations';}
+      if(t.progressWall!==undefined)task.lastProgressAt=supervisor.clock.now()-Math.max(0,Date.now()-t.progressWall);
+      if(t.cancellation){task.cancellation=t.cancellation;if(t.cancellation!=='none'&&task.phase!=='terminal')task.health='cancel_unknown';}}
+    supervisor.nativeObservation=(task,snapshot,signal)=>this.guard(task,snapshot,signal);
+  }
+  async enable(port:NativeSessionPort){
+    // Global job inventory does not initialize a location or recurse into plugins.
+    // Do not substitute a location-scoped session/config probe during setup.
+    await this.api.probe();if(this.disposed)throw Error('Native supervisor disposed');
+    this.ports.add(port);this.port=port;this.enabled=true;
+    return()=>{this.ports.delete(port);this.port=[...this.ports].at(-1);this.enabled=!!this.port;};
+  }
+  get available(){return this.enabled&&!this.disposed;}
+  disable(){this.enabled=false;this.port=undefined;}
+  async prepare(input:unknown,ctx:NativeCall):Promise<NativeInvocation>{
+    if(!this.available)throw Error('Native supervision capabilities unavailable');ctx.signal.throwIfAborted();
+    // Never call back into server HTTP during plugin setup: location startup may
+    // be waiting for setup itself. Probe reads at first use, before native dispatch.
+    this.capability??=this.api.probe();
+    try{await this.capability;}catch(error){this.capability=undefined;throw error;}
+    const prior=this.ledger.snapshot().invocations.find(t=>same(t,ctx));if(prior)return prior;
+    const data=object(input);
+    if(typeof data.agent!=='string'||typeof data.description!=='string')throw Error('Native subagent role and title required');
+    const parent=await this.api.session(ctx.sessionID,ctx.signal);
+    if(parent.id!==ctx.sessionID)throw Error('Native parent mismatch');
+    const rootId=await this.rootBefore(ctx.sessionID,ctx.messageID,ctx.signal);
+    const value:NativeInvocation={taskId:randomUUID(),attemptId:randomUUID(),parentSessionId:ctx.sessionID,rootId,assistantId:ctx.messageID,callId:ctx.id,
+      agent:data.agent,title:data.description.replace(/[\x00-\x1f\x7f]/g,' ').slice(0,500)||'Native subagent',submission:'prepared',jobSeen:false,settled:false};
+    return this.ledger.update(s=>{const prior=s.invocations.find(t=>same(t,ctx));if(prior)return prior;s.invocations.push(value);return value;});
+  }
+  private async rootBefore(parent:string,assistant:string,signal:AbortSignal):Promise<string>{
+    let cursor:string|undefined,found=false,goalId:string|undefined;const seen=new Set<string>();
+    for(let page=0;page<128;page++){
+      const records=await this.api.messagePage(parent,cursor,signal);
+      for(const r of records.data){
+        if(typeof r.id!=='string'||seen.has(r.id))throw Error('Native transcript continuity unavailable');seen.add(r.id);
+        if(r.id===assistant){if(r.type!=='assistant')throw Error('Native assistant mismatch');found=true;}
+        if(!found)continue;
+        if(r.type==='user'&&!goalId)return r.id;
+        if(r.type==='synthetic'){
+          const alert=this.ledger.snapshot().alerts.find(a=>a.receipt.parentSessionId===parent&&a.receipt.messageId===r.id);
+          if(alert)return alert.receipt.rootId;
+          const meta=object(r.metadata??{});
+          if(meta.source==='goal'&&typeof meta.goalID==='string'){
+            if(!goalId)goalId=meta.goalID;
+            if(meta.goalID===goalId&&typeof r.description==='string')return r.id;
+            continue;
+          }
+          if(goalId)continue;
+          if(meta.source==='subagent'&&typeof meta.childID==='string'){
+            const owners=this.ledger.snapshot().invocations.filter(t=>!t.joinedTo&&t.parentSessionId===parent&&t.childSessionId===meta.childID);
+            const roots=new Set(owners.map(t=>t.rootId));if(roots.size===1)return owners[0]!.rootId;
+            throw Error('Native report attempt cannot be verified for reused child');
+          }
+          if(meta.source==='supervisor')throw Error('Native exception root cannot be verified');
+          return r.id; // An independent synthetic input owns itself, never the latest user.
+        }
+      }
+      if(!records.next||records.next===cursor)break;cursor=records.next;
+    }
+    throw Error('Native invocation root unavailable');
+  }
+  async bind(invocation:NativeInvocation,childId:string,signal:AbortSignal){
+    const current=this.ledger.snapshot().invocations.find(t=>t.taskId===invocation.taskId);if(!current)throw Error('Native invocation lost');
+    if(current.childSessionId){if(current.childSessionId!==childId)throw Error('Native child changed');return;}
+    const child=await this.api.session(childId,signal);
+    if(child.parentID!==current.parentSessionId||child.id===current.parentSessionId)throw Error('Native child ancestry mismatch');
+    const jobs=await this.api.jobs(current.parentSessionId,signal),running=jobs.some(j=>j.kind==='subagent'&&j.childSessionID===childId&&j.status==='running');
+    const old=this.ledger.snapshot().invocations.filter(t=>!t.joinedTo&&t.childSessionId===childId).at(-1);
+    if(old&&!old.settled&&old.cancellation&&old.cancellation!=='none')throw Error('Cancelled native attempt cannot accept followup work before verified settlement');
+    if(old&&!old.settled&&!running){await this.supervisor.observe(old.taskId,old.parentSessionId);const previous=this.supervisor.registry.get(old.taskId,old.parentSessionId);if(previous.phase!=='terminal')throw Error('Previous native child lifecycle is uncertain');await this.settle([previous]);}
+    if(!old&&running)throw Error('Running native child lacks original ownership');
+    const baseline=(await this.api.messagePage(childId,undefined,signal)).data[0]?.id;
+    const updated=await this.ledger.update(s=>{const t=s.invocations.find(t=>t.taskId===current.taskId)!;
+      t.childSessionId=childId;if(typeof baseline==='string')t.baselineId=baseline;
+      if(old&&running)t.joinedTo=old.taskId;return structuredClone(t);});
+    if(!updated.joinedTo)this.supervisor.registry.adoptNative({...updated,childSessionId:childId});
+    this.dirty.add(updated.joinedTo??updated.taskId);
+  }
+  async finish(taskId:string,accepted:boolean){await this.ledger.update(s=>{const t=s.invocations.find(t=>t.taskId===taskId);if(t)t.submission=accepted?'accepted':'unknown';});this.dirty.add(taskId);}
+  wrap(original:NativeTool['execute']):NativeTool['execute']{
+    if(this.wrapped.has(original))return original;
+    const wrapped:NativeTool['execute']=(input,ctx)=>{
+      const key=[ctx.sessionID,ctx.messageID,ctx.id].join(':');const prior=this.calls.get(key);if(prior)return prior;
+      const run=(async()=>{
+      const invocation=await this.prepare(input,ctx);
+      if(invocation.submission!=='prepared')throw Error('Native invocation already attempted; inspect its original task, never redispatch');
+      await this.ledger.update(s=>{const current=s.invocations.find(t=>t.taskId===invocation.taskId)!;if(current.submission!=='prepared')throw Error('Native invocation already attempted');current.submission='submitting';});
+      try{const result=await original(input,{...ctx,progress:async metadata=>{
+        if(typeof metadata.sessionID==='string')await this.bind(invocation,metadata.sessionID,ctx.signal);
+        await ctx.progress(metadata);
+      }});
+        if(typeof result.metadata?.sessionID==='string')await this.bind(invocation,result.metadata.sessionID,ctx.signal);
+        await this.finish(invocation.taskId,true);return result;
+      }catch(error){await this.finish(invocation.taskId,false);throw error;}
+      })().finally(()=>this.calls.delete(key));this.calls.set(key,run);return run;
+    };
+    this.wrapped.add(wrapped);return wrapped;
+  }
+  async ensureChild(child:string,signal:AbortSignal){
+    // Normally committed synchronously by wrapped progress before prompt admission.
+    // A bounded wait covers location aliases/event scheduling; it never guesses.
+    for(let i=0;i<20;i++){
+      signal.throwIfAborted();const rows=this.supervisor.registry.all().filter(t=>t.childSessionId===child&&t.phase!=='terminal');
+      if(rows.length===1)return;if(rows.length>1)throw Error('Ambiguous native child ownership');
+      await this.supervisor.clock.sleep(50,signal);
+    }
+    throw Error('Native child binding unavailable; no command was launched');
+  }
+  async claimCommand(child:string,callId:string,signal:AbortSignal){
+    await this.ensureChild(child,signal);
+    return this.ledger.update(s=>{const rows=s.invocations.filter(t=>!t.joinedTo&&t.childSessionId===child&&!t.settled);
+      if(rows.length!==1)throw Error('Native command ownership uncertain');const t=rows[0]!;
+      if(t.cancellation&&t.cancellation!=='none')throw Error('Cancelled native attempt cannot launch another command');
+      if(t.commands?.some(c=>c.callId===callId))throw Error('Native command already attempted; inspect its original execution instead of relaunching');
+      if(s.invocations.some(old=>old.childSessionId===child&&old.taskId!==t.taskId&&old.commands?.some(c=>!c.stopped)))throw Error('Previous native execution stop is unverified');
+      (t.commands??=[]).push({callId,stopped:false});return t.taskId;
+    });
+  }
+  async executionEvidence(executions:Execution[]){
+    const claims=this.ledger.snapshot().invocations.flatMap(t=>(t.commands??[]).map(c=>({t,c})));
+    const updates=claims.flatMap(({t,c})=>{
+      const e=executions.find(e=>e.taskId===t.taskId&&e.attemptId===t.attemptId&&e.toolCallId===c.callId);
+      if(!e)return [];
+      const stopped=e.phase==='permission_denied'||e.phase==='start_failed'&&!e.cancelOutcomeUnknown&&e.startedAt===undefined&&!e.sample||e.phase==='stopped'&&e.sample?.ownedProcessesStopped===true&&!e.sample.coverageUnknown&&!e.cancelOutcomeUnknown;
+      return c.executionId===e.executionId&&c.stopped===stopped?[]:[{taskId:t.taskId,callId:c.callId,executionId:e.executionId,stopped}];
+    });
+    if(updates.length)await this.ledger.update(s=>{for(const u of updates){const c=s.invocations.find(t=>t.taskId===u.taskId)!.commands!.find(c=>c.callId===u.callId)!;c.executionId=u.executionId;c.stopped=u.stopped;}});
+  }
+  private async guard(task:Task,snapshot:Snapshot,signal:AbortSignal){
+    const invocation=this.ledger.snapshot().invocations.find(t=>t.taskId===task.taskId&&!t.joinedTo);
+    if(!invocation||invocation.childSessionId!==task.childSessionId)throw Error('Native invocation unavailable');
+    const progressHash=createHash('sha256').update(JSON.stringify([snapshot.activity,snapshot.processActivity])).digest('hex');
+    if(progressHash===invocation.progressHash){snapshot.activity=[];snapshot.processActivity=undefined;}
+    else await this.ledger.update(s=>{const t=s.invocations.find(t=>t.taskId===task.taskId)!;t.progressHash=progressHash;t.progressWall=Date.now();});
+    const jobs=await this.api.jobs(task.childSessionId!,signal);
+    const parentJobs=await this.api.jobs(task.parentSessionId,signal);
+    const own=parentJobs.filter(j=>j.kind==='subagent'&&j.childSessionID===task.childSessionId);
+    if(own.length&&!invocation.jobSeen)await this.ledger.update(s=>{s.invocations.find(t=>t.taskId===task.taskId)!.jobSeen=true;});
+    const newRecords=snapshot.messageIds?.some(id=>id!==invocation.baselineId)&&(!invocation.baselineId||snapshot.messageIds?.includes(invocation.baselineId));
+    const afterBaseline=invocation.baselineId?snapshot.messageIds?.at(-1)!==invocation.baselineId:newRecords;
+    const uncertainProcess=invocation.commands?.some(c=>!c.stopped)&&this.supervisor.processEvidence?.(task)?.pending!==true;
+    if(uncertainProcess){snapshot.process='unknown';snapshot.processReviewNeeded=true;}
+    if(invocation.submission!=='accepted'||!afterBaseline||uncertainProcess||jobs.some(j=>j.status==='running')||own.some(j=>j.status==='running')){
+      snapshot.terminal=undefined;snapshot.result=undefined;snapshot.executionStopConfirmed=false;
+    }
+  }
+  async event(value:unknown){
+    const e=object(value),data=object(e.data??{});
+    const id=data.sessionID;
+    if(typeof id==='string')for(const t of this.ledger.snapshot().invocations)if(!t.joinedTo&&!t.settled&&t.childSessionId===id)this.dirty.add(t.taskId);
+    if(e.type==='session.inbox.delivered'&&typeof data.inboxID==='string'&&this.ledger.snapshot().alerts.some(a=>a.receipt.parentSessionId===id&&a.receipt.messageId===data.inboxID))await this.ledger.update(s=>{
+      const a=s.alerts.find(a=>a.receipt.parentSessionId===id&&a.receipt.messageId===data.inboxID);
+      if(a&&['submitting','submitted','unknown'].includes(a.state))a.state='observed';
+    });
+  }
+  async tick(){
+    if(!this.available)return;const now=Date.now(),all=now>=this.nextRead;if(all)this.nextRead=now+10000;
+    const tasks=this.supervisor.registry.all().filter(t=>t.native&&t.phase!=='terminal'&&(all||this.dirty.has(t.taskId))&&now-(this.lastRead.get(t.taskId)??0)>=3000);
+    for(let i=0;i<tasks.length;i+=4)await Promise.all(tasks.slice(i,i+4).map(async t=>{this.dirty.delete(t.taskId);this.lastRead.set(t.taskId,now);await this.supervisor.observe(t.taskId,t.parentSessionId);}));
+    const native=this.supervisor.registry.all().filter(t=>t.native);
+    const settled=native.filter(t=>t.phase==='terminal'&&!this.ledger.snapshot().invocations.find(row=>row.taskId===t.taskId)?.settled);
+    if(settled.length)await this.settle(settled);
+    for(const task of native)await this.alert(task);
+  }
+  private settle(tasks:Task[]){return this.ledger.update(s=>{for(const task of tasks){const t=s.invocations.find(row=>row.taskId===task.taskId)!;t.settled=true;
+    if(task.outcome)t.outcome=task.outcome;if(task.result?.messageId)t.resultId=task.result.messageId;
+  }});}
+  private async alert(task:Task){
+    const prior=this.ledger.snapshot().alerts.filter(a=>a.receipt.taskId===task.taskId);
+    const needed=task.phase!=='terminal'&&alertHealth(task)&&task.cancellation==='none';
+    for(const a of prior.filter(a=>!a.resolved&&(!needed||a.health!==task.health))){
+      if(!['handled','dropped'].includes(a.state)){
+        if(a.state==='prepared')await this.drop(a);
+        else if(this.port)try{await this.port.inbox.cancel({sessionID:a.receipt.parentSessionId,inboxID:a.receipt.messageId});await this.drop(a);}catch{/* Delivery may already have occurred. Status reads must revalidate. */}
+      }
+      await this.ledger.update(s=>{s.alerts.find(row=>row.receipt.alertId===a.receipt.alertId)!.resolved=true;});
+    }
+    if(!needed)return;
+    const pending=prior.find(a=>!a.resolved&&a.health===task.health&&!['handled','dropped'].includes(a.state));
+    if(pending){
+      if(pending.state==='prepared')await this.submit(pending,task);
+      else if(['submitting','unknown','submitted'].includes(pending.state)){
+        const delivery=await this.api.alertDelivery(pending.receipt.parentSessionId,pending.receipt.messageId);
+        if(delivery){const r=delivery.record,meta=object(delivery.queued?object(r.payload).metadata:r.metadata);
+          if(r.id!==pending.receipt.messageId||r.type!=='synthetic'||meta.alertId!==pending.receipt.alertId||meta.taskId!==task.taskId||meta.attemptId!==task.attemptId)throw Error('Native alert delivery identity mismatch');
+          await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===pending.receipt.alertId)!;if(['submitting','submitted','unknown'].includes(a.state))a.state=delivery.queued?'submitted':'observed';});}
+      }return;
+    }
+    // One alert per health episode. Handling does not cause a notification loop.
+    if(prior.some(a=>!a.resolved&&a.health===task.health))return;
+    const t=this.ledger.snapshot().invocations.find(t=>t.taskId===task.taskId);if(!t?.childSessionId)return;
+    const receipt:NativeReceipt={schemaVersion:1,integrationId:this.ledger.integrationId,parentSessionId:t.parentSessionId,rootId:t.rootId,assistantId:t.assistantId,callId:t.callId,
+      childSessionId:t.childSessionId,taskId:t.taskId,attemptId:t.attemptId,alertId:randomUUID(),messageId:'msg_'+randomBytes(16).toString('hex')};
+    const a:NativeAlert={receipt,health:task.health,state:'prepared'};
+    await this.ledger.update(s=>{s.alerts.push(a);});await this.submit(a,task);
+  }
+  private async submit(alert:NativeAlert,task:Task){
+    if(!this.port||task.phase==='terminal'||task.cancellation!=='none'||task.health!==alert.health)return this.drop(alert);
+    await this.ledger.receipt(alert.receipt);
+    await this.ledger.update(s=>{s.alerts.find(a=>a.receipt.alertId===alert.receipt.alertId)!.state='submitting';});
+    const r=alert.receipt;
+    try{
+      const response=object(await this.port.synthetic({sessionID:r.parentSessionId,id:r.messageId,delivery:'queue',description:'Supervisor task needs inspection',
+        metadata:{source:'supervisor',alertId:r.alertId,taskId:r.taskId,attemptId:r.attemptId,childSessionId:r.childSessionId,rootId:r.rootId},
+        text:`Supervisor exception for original request ${r.rootId}, task ${r.taskId}, attempt ${r.attemptId}, child ${r.childSessionId}: ${alert.health}. Read supervisor_native_status for this task and inspect current evidence. This belongs to the original request, not later prompts. Acknowledge with supervisor_native_ack only after inspection; decide routine recovery yourself. Never relaunch without verified old-execution stop evidence. Native completion reports remain authoritative.`}));
+      if(response.id!==r.messageId||response.sessionID!==r.parentSessionId||response.type!=='synthetic'||response.delivery!=='queue')throw Error('Native synthetic acknowledgement mismatch');
+      await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===r.alertId)!;if(a.state==='submitting')a.state='submitted';});
+    }catch{await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===r.alertId)!;if(a.state==='submitting')a.state='unknown';});}
+  }
+  private drop(alert:NativeAlert){return this.ledger.update(s=>{s.alerts.find(a=>a.receipt.alertId===alert.receipt.alertId)!.state='dropped';});}
+  async status(parent:string,taskId?:string,assistant?:string){
+    const rows=this.ledger.snapshot().invocations.filter(t=>(t.parentSessionId===parent||t.childSessionId===parent)&&!t.joinedTo&&(!taskId||t.taskId===taskId));
+    if(taskId&&!rows.length)throw Error('Native task not owned by this parent');
+    for(const t of rows)if(t.childSessionId)await this.supervisor.observe(t.taskId,t.parentSessionId);
+    if(assistant){
+      const input=await this.inputBefore(parent,assistant);
+      const a=this.ledger.snapshot().alerts.find(a=>a.receipt.parentSessionId===parent&&a.receipt.messageId===input&&rows.some(t=>t.taskId===a.receipt.taskId));
+      if(a)await this.ledger.update(s=>{s.alerts.find(row=>row.receipt.alertId===a.receipt.alertId)!.inspectedBy=assistant;});
+    }
+    return Promise.all(rows.map(async original=>{const t=this.ledger.snapshot().invocations.find(t=>t.taskId===original.taskId)!;
+      const result=t.childSessionId?this.supervisor.result(t.taskId,t.parentSessionId):undefined;
+      const restored=!result?.result&&t.resultId&&t.outcome&&t.childSessionId?{messageId:t.resultId,outcome:t.outcome,text:await this.api.result(t.childSessionId,t.resultId)}:undefined;
+      return {...t,...result,...(restored?{result:restored}:{}),alerts:this.ledger.snapshot().alerts.filter(a=>a.receipt.taskId===t.taskId).map(a=>({alertId:a.receipt.alertId,state:a.state,health:a.health,resolved:a.resolved===true}))};
+    }));
+  }
+  async cancel(parent:string,taskId:string,signal?:AbortSignal){
+    signal?.throwIfAborted();
+    const task=this.supervisor.registry.get(taskId,parent);if(!task.native)throw Error('Not a native task');
+    if(task.phase==='terminal')return this.supervisor.result(taskId,parent);
+    // Cancellation is durable before the native interrupt can cross the boundary.
+    await this.ledger.update(s=>{s.invocations.find(t=>t.taskId===taskId)!.cancellation='requested';});
+    try{const result=await this.supervisor.cancel(taskId,parent,signal);
+      await this.ledger.update(s=>{s.invocations.find(t=>t.taskId===taskId)!.cancellation=task.cancellation;});return result;
+    }catch(error){if(task.cancellation==='none'){task.cancellation='unknown';task.health='cancel_unknown';}
+      await this.ledger.update(s=>{s.invocations.find(t=>t.taskId===taskId)!.cancellation=task.cancellation;});throw error;}
+  }
+  async acknowledge(parent:string,alertId:string,assistant:string){
+    const a=this.ledger.snapshot().alerts.find(a=>a.receipt.alertId===alertId&&a.receipt.parentSessionId===parent);if(!a)throw Error('Alert not owned');
+    // Exact transcript ancestry, not merely the same parent session, proves handling.
+    const root=await this.inputBefore(parent,assistant);
+    if(root!==a.receipt.messageId)throw Error('Alert acknowledgement belongs to another input');
+    if(!a.inspectedBy||await this.inputBefore(parent,a.inspectedBy)!==root)throw Error('Read current native task evidence before acknowledging this alert');
+    const task=this.supervisor.registry.get(a.receipt.taskId,parent);
+    if(task.phase==='terminal'||task.health!==a.health||task.cancellation!=='none'){await this.drop(a);return {handled:false,stale:true};}
+    return this.ledger.update(s=>{const current=s.alerts.find(row=>row.receipt.alertId===alertId)!;if(current.state==='dropped')return {handled:false,stale:true};current.state='handled';current.handledBy=assistant;return {handled:true,stale:false};});
+  }
+  private async inputBefore(parent:string,assistant:string){
+    let cursor:string|undefined,found=false;
+    for(let i=0;i<128;i++){const page=await this.api.messagePage(parent,cursor);for(const r of page.data){if(r.id===assistant)found=true;if(found&&(r.type==='user'||r.type==='synthetic'))return r.id;}
+      if(!page.next||page.next===cursor)break;cursor=page.next;}throw Error('Native alert input unavailable');
+  }
+  dispose(){this.disposed=true;this.disable();}
+}

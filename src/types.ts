@@ -30,6 +30,8 @@ export interface Snapshot {
   result?: TaskResult;
 }
 export interface Task extends Identity {
+  /** OpenCode owns dispatch/completion for this imported native invocation. */
+  native?: { rootId: string; assistantId: string; callId: string };
   questionIds?: string[];
   permissions?: PermissionEvidence[];
   permissionObservation?: 'current' | 'unavailable';

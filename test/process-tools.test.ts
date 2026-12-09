@@ -7,7 +7,7 @@ import type { JobSample } from '../src/job-client.ts';
 import { ViewProjection } from '../src/view-projection.ts';
 import { processProgress } from '../src/process-progress.ts';
 
-async function setup() {
+async function setup(beforeStart?: (sessionId:string,callId:string,signal:AbortSignal)=>Promise<void>) {
   const clock = new FakeClock(), api = new FakeApi(), supervisor = new Supervisor(api, clock);
   const task = supervisor.registry.register('ses_parent'); task.phase = 'dispatching'; supervisor.registry.attach(task, 'ses_child'); task.phase = 'active';
   let launches = 0, denied = false, changes: Partial<JobSample> = {};
@@ -23,7 +23,7 @@ async function setup() {
         stdout: { text: 'private output', totalBytes: 14, retainedBytes: 14, truncated: false },
         stderr: { text: '', totalBytes: 0, retainedBytes: 0, truncated: false }, scope: 'local', ...changes };
     }, async close() { return false; } };
-  });
+  },beforeStart);
   const permissions: unknown[] = [];
   const ctx = (sessionID = 'ses_child') => ({ sessionID, messageID: 'message_1', agent: 'coder', directory: process.cwd(), worktree: process.cwd(),
     abort: new AbortController().signal, metadata() {}, async ask(request: unknown) { permissions.push(request); if (denied) throw Error('denied'); } });
@@ -60,6 +60,15 @@ test('trusted child launch checks exact command permission; foreign/direct calls
   await assert.rejects(x.runtime.tools.supervisor_process_status.execute({ executionId: e.executionId }, x.ctx('ses_foreign')));
   assert.equal(await x.runtime.tools.supervisor_process_status.execute({}, x.ctx('ses_foreign')), '[]');
   assert.equal(Object.keys(x.runtime.tools).some(k => k.includes('cancel')), false);
+});
+
+test('native ownership commit follows validation and precedes permission and any launch',async()=>{
+  const calls:string[]=[];let accept=false;
+  const x=await setup(async(session,call)=>{calls.push(session+':'+call);if(!accept)throw Error('Ownership unavailable');});
+  await assert.rejects(x.start('invalid','ses_child',{'BAD=NAME':'x'}),/environment/);assert.deepEqual(calls,[]);
+  await assert.rejects(x.start('invalid-review','ses_child',undefined,{estimatedDurationMs:1000}),/estimateReason/);assert.deepEqual(calls,[]);
+  await assert.rejects(x.start('owned'),/Ownership unavailable/);assert.deepEqual(calls,['ses_child:owned']);assert.equal(x.launches(),0);assert.equal(x.permissions.length,0);
+  accept=true;await x.start('permitted');assert.equal(x.launches(),1);assert.equal(x.permissions.length,1);
 });
 
 test('permission denial never starts, repeated call is idempotent, separate commands retain distinct identity', async () => {

@@ -1,0 +1,149 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp,rm,readFile,writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { NativeLedger } from '../src/native-ledger.ts';
+import { NativeSupervision, type NativeCall, type NativeSessionPort } from '../src/native-supervision.ts';
+import { NativeTaskApi, type NativeJob } from '../src/native-task-api.ts';
+import { Supervisor } from '../src/supervisor.ts';
+import { FakeApi,FakeClock,snapshot } from './helpers.ts';
+const integration='a'.repeat(64),key='b'.repeat(64);
+class NativeApi extends NativeTaskApi {
+  rows=new Map<string,Record<string,unknown>[]>();
+  jobRows:NativeJob[]=[];
+  deliveries=new Map<string,{queued:boolean;record:Record<string,unknown>}>();
+  constructor(){super({baseUrl:'http://127.0.0.1:42000',directory:process.cwd(),authorization:'',isCurrent:()=>true});}
+  override async probe(){}
+  override async session(id:string){return {id,parentID:id==='ses_parent'?undefined:'ses_parent',location:{directory:process.cwd()}};}
+  override async messagePage(id:string,cursor?:string,_signal?:AbortSignal,limit=6){const data=[...(this.rows.get(id)??[])].reverse(),offset=Number(cursor??0),rows=data.slice(offset,offset+limit);return {data:rows,...(offset+rows.length<data.length?{next:String(offset+rows.length)}:{})};}
+  override async jobs(id:string){return this.jobRows.filter(j=>j.sessionID===id||j.childSessionID===id);}
+  override async alertDelivery(_parent:string,id:string){return this.deliveries.get(id);}
+}
+async function fixture(){
+  const directory=await mkdtemp(join(tmpdir(),'native-supervision-')),ledger=await NativeLedger.load(directory,integration,key),nativeApi=new NativeApi(),legacyApi=new FakeApi(),clock=new FakeClock(),supervisor=new Supervisor(legacyApi,clock);
+  const native=new NativeSupervision(ledger,nativeApi,supervisor),sent:Record<string,unknown>[]=[],cancelled:string[]=[];
+  const observe=legacyApi.observe.bind(legacyApi);legacyApi.observe=async id=>structuredClone(await observe(id));
+  const port:NativeSessionPort={synthetic:async input=>{sent.push(input);const result={id:input.id,sessionID:input.sessionID,type:'synthetic',delivery:input.delivery,payload:{metadata:input.metadata}};nativeApi.deliveries.set(input.id,{queued:true,record:result});return result;},inbox:{cancel:async input=>{cancelled.push(input.inboxID);nativeApi.deliveries.delete(input.inboxID);}}};
+  await native.enable(port);
+  const ctx:NativeCall={sessionID:'ses_parent',messageID:'msg_assistantA',id:'call_A',agent:'researcher',signal:new AbortController().signal,progress:async()=>{}};
+  nativeApi.rows.set('ses_parent',[{id:'msg_A',type:'user'},{id:ctx.messageID,type:'assistant'}]);
+  legacyApi.snapshots.set('ses_child',snapshot('ses_child',{messageIds:['msg_childInput'],activity:['first']}));
+  return {directory,ledger,nativeApi,legacyApi,clock,supervisor,native,ctx,port,sent,cancelled,close:async()=>{native.dispose();await rm(directory,{recursive:true,force:true});}};
+}
+const input={agent:'coder',description:'Implement parser',prompt:'Authorized fixture'};
+test('native tool remains the only dispatcher; child ownership is durable before prompt/managed execution, duplicate identity cannot create another task',async()=>{
+  const f=await fixture();try{
+    let calls=0;
+    const execute=f.native.wrap(async(_input,ctx)=>{calls++;await ctx.progress({sessionID:'ses_child',status:'running'});
+      await f.native.claimCommand('ses_child','child_call',ctx.signal);
+      const persisted=await NativeLedger.load(f.directory,integration,key);
+      assert.equal(persisted.snapshot().invocations[0]!.childSessionId,'ses_child');
+      return {content:'Native result',metadata:{sessionID:'ses_child'}};
+    });
+    assert.equal((await execute(input,f.ctx)).content,'Native result');assert.equal(calls,1);
+    assert.equal(f.legacyApi.creates,0);assert.equal(f.legacyApi.dispatches,0);
+    const first=await f.native.prepare(input,f.ctx),again=await f.native.prepare(input,f.ctx);
+    assert.equal(first.taskId,again.taskId);assert.equal(f.ledger.snapshot().invocations.length,1);
+    await assert.rejects(f.native.claimCommand('ses_child','child_call',f.ctx.signal),/already attempted/);
+  }finally{await f.close();}
+});
+test('A exception queues during B/C; reload and duplicate ticks do not resubmit, delivery is separate from handling',async()=>{
+  const f=await fixture();try{
+    const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);
+    f.nativeApi.rows.get('ses_parent')!.push({id:'msg_B',type:'user'},{id:'msg_replyB',type:'assistant'},{id:'msg_C',type:'user'});
+    await f.supervisor.observe(t.taskId,'ses_parent');f.clock.time=400000;await f.native.tick();assert.equal(f.sent.length,1);
+    const notice=f.ledger.snapshot().alerts[0]!;assert.equal(notice.receipt.rootId,'msg_A');assert.equal(notice.state,'submitted');assert.equal(f.sent[0]!.delivery,'queue');
+    await f.native.tick();assert.equal(f.sent.length,1);
+    await f.native.event({type:'session.inbox.delivered',data:{sessionID:'ses_parent',inboxID:notice.receipt.messageId}});
+    assert.equal(f.ledger.snapshot().alerts[0]!.state,'observed');
+    await assert.rejects(f.native.acknowledge('ses_parent',notice.receipt.alertId,'msg_replyB'),/another input/);
+    f.nativeApi.rows.get('ses_parent')!.push({id:notice.receipt.messageId,type:'synthetic',metadata:{source:'supervisor'}},{id:'msg_alertReply',type:'assistant'});
+    await assert.rejects(f.native.acknowledge('ses_parent',notice.receipt.alertId,'msg_alertReply'),/Read current/);
+    await f.native.status('ses_parent',t.taskId,'msg_alertReply');
+    await f.native.acknowledge('ses_parent',notice.receipt.alertId,'msg_alertReply');assert.equal(f.ledger.snapshot().alerts[0]!.state,'handled');
+    const reloaded=new NativeSupervision(await NativeLedger.load(f.directory,integration,key),f.nativeApi,new Supervisor(f.legacyApi,f.clock));
+    await reloaded.enable(f.port);await reloaded.tick();assert.equal(f.sent.length,1);reloaded.dispose();
+  }finally{await f.close();}
+});
+test('ambiguous queued submission is durable and never automatically retried',async()=>{
+  const f=await fixture();try{
+    const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);
+    let attempts=0;await f.native.enable({synthetic:async()=>{attempts++;throw Error('lost response');},inbox:f.port.inbox});
+    await f.supervisor.observe(t.taskId,'ses_parent');f.clock.time=400000;await f.native.tick();assert.equal(f.ledger.snapshot().alerts[0]!.state,'unknown');await f.native.tick();assert.equal(attempts,1);
+    const reloaded=new NativeSupervision(await NativeLedger.load(f.directory,integration,key),f.nativeApi,new Supervisor(f.legacyApi,f.clock));
+    await reloaded.enable({synthetic:async()=>{attempts++;throw Error('must not retry');},inbox:f.port.inbox});await reloaded.tick();assert.equal(attempts,1);reloaded.dispose();
+  }finally{await f.close();}
+});
+test('completed child report cannot finish a running descendant; native completion does not enqueue a second completion message',async()=>{
+  const f=await fixture();try{
+    const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);
+    f.legacyApi.snapshots.set('ses_child',snapshot('ses_child',{status:'idle',terminal:'completed',messageIds:['msg_childInput','msg_done'],result:{messageId:'msg_result',text:'Ready',outcome:'completed'}}));
+    f.nativeApi.jobRows=[{id:'job_nested',kind:'subagent',sessionID:'ses_child',childSessionID:'ses_nested',status:'running',started:1}];
+    await f.supervisor.observe(t.taskId,'ses_parent');assert.equal(f.supervisor.status(t.taskId,'ses_parent').phase,'active');
+    f.nativeApi.jobRows=[];await f.supervisor.observe(t.taskId,'ses_parent');assert.equal(f.supervisor.status(t.taskId,'ses_parent').phase,'terminal');await f.native.tick();assert.equal(f.sent.length,0);
+  }finally{await f.close();}
+});
+test('same running child followup preserves A; subsequent idle reuse receives a distinct attempt without moving A',async()=>{
+  const f=await fixture();try{
+    const a=await f.native.prepare(input,f.ctx);await f.native.bind(a,'ses_child',f.ctx.signal);await f.native.finish(a.taskId,true);
+    f.nativeApi.jobRows=[{id:'ses_child',kind:'subagent',sessionID:'ses_parent',childSessionID:'ses_child',status:'running',started:1}];
+    f.nativeApi.rows.get('ses_parent')!.push({id:'msg_B',type:'user'},{id:'msg_assistantB',type:'assistant'});
+    const b=await f.native.prepare(input,{...f.ctx,messageID:'msg_assistantB',id:'call_B'});await f.native.bind(b,'ses_child',f.ctx.signal);await f.native.finish(b.taskId,true);
+    assert.equal(f.ledger.snapshot().invocations[1]!.joinedTo,a.taskId);assert.equal(f.supervisor.registry.all().length,1);
+    f.nativeApi.jobRows=[];f.legacyApi.snapshots.set('ses_child',snapshot('ses_child',{status:'idle',terminal:'completed',messageIds:['msg_end']}));await f.native.tick();
+    f.nativeApi.rows.get('ses_parent')!.push({id:'msg_C',type:'user'},{id:'msg_assistantC',type:'assistant'});
+    const c=await f.native.prepare(input,{...f.ctx,messageID:'msg_assistantC',id:'call_C'});await f.native.bind(c,'ses_child',f.ctx.signal);
+    assert.notEqual(c.attemptId,a.attemptId);assert.equal(f.supervisor.registry.all().length,2);assert.equal(f.supervisor.registry.get(a.taskId,'ses_parent').native!.rootId,'msg_A');
+  }finally{await f.close();}
+});
+test('unknown process claim survives reload and prevents false closeout and overlapping replacement',async()=>{
+  const f=await fixture();try{
+    const a=await f.native.prepare(input,f.ctx);await f.native.bind(a,'ses_child',f.ctx.signal);await f.native.finish(a.taskId,true);await f.native.claimCommand('ses_child','call_process',f.ctx.signal);
+    f.legacyApi.snapshots.set('ses_child',snapshot('ses_child',{status:'idle',terminal:'completed',messageIds:['msg_done']}));
+    const reloaded=new NativeSupervision(await NativeLedger.load(f.directory,integration,key),f.nativeApi,new Supervisor(f.legacyApi,f.clock));await reloaded.enable(f.port);await reloaded.tick();
+    const result=await reloaded.status('ses_parent',a.taskId);assert.equal(result[0]!.phase,'active');assert.equal(result[0]!.health,'suspected_stall');assert.equal(result[0]!.safeToRetry,false);reloaded.dispose();
+  }finally{await f.close();}
+});
+test('signed ledger and receipt reject tampering and cross-integration reuse',async()=>{
+  const f=await fixture();try{
+    const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);await f.supervisor.observe(t.taskId,'ses_parent');f.clock.time=400000;await f.native.tick();
+    await assert.rejects(NativeLedger.load(f.directory,'c'.repeat(64),key),/identity/);
+    const path=join(f.ledger.directory,'ledger.json'),raw=JSON.parse(await readFile(path,'utf8'));raw.payload.invocations[0].rootId='msg_C';await writeFile(path,JSON.stringify(raw));
+    await assert.rejects(NativeLedger.load(f.directory,integration,key),/Invalid native/);
+  }finally{await f.close();}
+});
+
+test('duplicate concurrent native calls share one dispatch and an accepted invocation never dispatches again',async()=>{
+  const f=await fixture();try{let calls=0;const execute=f.native.wrap(async(_i,c)=>{calls++;await c.progress({sessionID:'ses_child'});return {content:'Started',metadata:{sessionID:'ses_child'}};});
+    const [a,b]=await Promise.all([execute(input,f.ctx),execute(input,f.ctx)]);assert.deepEqual(a,b);assert.equal(calls,1);
+    await assert.rejects(execute(input,f.ctx),/already attempted/);assert.equal(calls,1);
+  }finally{await f.close();}
+});
+test('native cancellation survives reload, fences new commands, and never becomes safe-to-retry without stop evidence',async()=>{
+  const f=await fixture();try{
+    const a=await f.native.prepare(input,f.ctx);await f.native.bind(a,'ses_child',f.ctx.signal);await f.native.finish(a.taskId,true);
+    const result=await f.native.cancel('ses_parent',a.taskId);assert.equal(result.safeToRetry,false);
+    const restored=new Supervisor(f.legacyApi,f.clock),native=new NativeSupervision(await NativeLedger.load(f.directory,integration,key),f.nativeApi,restored);await native.enable(f.port);
+    assert.equal(restored.status(a.taskId,'ses_parent').cancellation,'acknowledged');assert.equal(restored.status(a.taskId,'ses_parent').health,'cancel_unknown');
+    assert.equal((await native.status('ses_child',a.taskId))[0]!.safeToRetry,false);native.dispose();
+    await assert.rejects(f.native.status('ses_foreign',a.taskId),/not owned/);
+  }finally{await f.close();}
+});
+test('an exception is deduplicated until recovery, but a later distinct failure episode can notify again',async()=>{
+  const f=await fixture();try{
+    const a=await f.native.prepare(input,f.ctx);await f.native.bind(a,'ses_child',f.ctx.signal);await f.native.finish(a.taskId,true);await f.supervisor.observe(a.taskId,'ses_parent');
+    f.clock.time=400000;await f.native.tick();assert.equal(f.sent.length,1);
+    f.legacyApi.snapshots.set('ses_child',snapshot('ses_child',{activity:['fresh'],messageIds:['msg_new']}));await f.supervisor.observe(a.taskId,'ses_parent');await f.native.tick();
+    assert.equal(f.ledger.snapshot().alerts[0]!.resolved,true);assert.equal(f.cancelled.length,1);
+    f.clock.time=800000;await f.supervisor.observe(a.taskId,'ses_parent');await f.native.tick();assert.equal(f.sent.length,2);
+  }finally{await f.close();}
+});
+
+test('native Goal start/resume invocations retain the immutable Goal root rather than the latest user prompt',async()=>{
+  const f=await fixture();try{
+    f.nativeApi.rows.set('ses_parent',[{id:'msg_goalRoot',type:'synthetic',description:'Goal objective',metadata:{source:'goal',goalID:'goal_A'}},
+      {id:'msg_B',type:'user'},{id:'msg_resume',type:'synthetic',metadata:{source:'goal',goalID:'goal_A'}},{id:f.ctx.messageID,type:'assistant'}]);
+    const task=await f.native.prepare(input,f.ctx);assert.equal(task.rootId,'msg_goalRoot');
+  }finally{await f.close();}
+});

@@ -35,7 +35,7 @@ export class Executions {
   all(): Execution[] { return [...this.entries.values()].map(e => this.copy(e)); }
   status(id: string, session: string): Execution { return this.copy(this.owned(id, session)); }
   async start(childSessionId: string, toolCallId: string, command: { executable: string; args: string[]; cwd: string; env?: Record<string, string>; artifactPaths: string[]; reviewPlan?: ProcessReviewPlan },
-    permission: () => Promise<void>, abort?: AbortSignal): Promise<Execution> {
+    permission: () => Promise<void>, abort?: AbortSignal, beforeStart?: () => Promise<void>): Promise<Execution> {
     if (this.disposed || !toolCallId) throw new Error('Execution owner unavailable');
     const tasks = this.registry.all().filter(t => t.childSessionId === childSessionId && t.phase !== 'terminal');
     if (tasks.length !== 1) throw new Error('Only a currently registered child may launch a managed command');
@@ -51,6 +51,9 @@ export class Executions {
       displayName: basename(command.executable).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 180) || 'Process',
       cancelRequested: false, cancelOutcomeUnknown: false, safeToRetry: false };
     const entry: Entry = { view, generation: 0 }; this.entries.set(view.executionId, entry);
+    if(beforeStart)try{await beforeStart();}catch(error){
+      view.phase='start_failed';view.health='unknown';view.reason='Process ownership could not be committed; no process started';throw error;
+    }
     try { await bounded(this.clock, 30_000, () => permission(), abort); }
     catch { view.phase = 'permission_denied'; view.health = 'unknown'; view.reason = 'Permission denied, aborted, or timed out; no process started'; return this.copy(entry); }
     if (!this.current(entry) || task.phase === 'terminal' || task.cancellation !== 'none' || abort?.aborted) {
