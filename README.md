@@ -1,5 +1,25 @@
 # OpenCode Task Supervisor
 
+## Native subagent supervision (0.1.19)
+
+On capable OpenCode runtimes, keep using the native `subagent` tool. Supervisor
+automatically records the original prompt, parent tool call, child and attempt
+before the child starts; no separate register/dispatch step is needed. Healthy
+monitoring stays internal. Native completion reports remain unchanged, while
+Supervisor exceptions use queued synthetic messages with durable, authenticated
+ownership. Later user prompts do not take over an earlier task's exception.
+
+`supervisor_native_status` reads owned task/process evidence without prompting the
+child. `supervisor_native_ack` acknowledges an exception only after its exact input
+has inspected current evidence. Existing legacy tasks retain their original tools.
+Capabilities determine the route; there is no exact OpenCode version allowlist.
+
+Use the updated companion GUI for original-bubble/Goal exception presentation.
+Install/update the plugin after active tasks finish, then reload the service;
+publishing or downloading does not hot-update an already loaded plugin. Unknown
+process coverage and cancellation still never authorize an overlapping retry.
+See [implementation and validation](docs/native-supervision.md).
+
 ## Process review deadlines
 
 Before `supervisor_run`, estimate duration from prior runs or workload when possible.
@@ -73,7 +93,7 @@ labels are not compatibility allowlists. OpenCode 2 uses `plugins` entries with
 `package` and `options`; OpenCode 1 retains its `plugin` tuples. Both share the
 same task, cancellation, process ownership and observation policy.
 
-Native V2 registration preserves named agents, catalog-validated model/variant
+Legacy V2 registration preserves named agents, catalog-validated model/variant
 selection and inherited deny rules. Dispatch stays inline until completion or attention by default; bounded checkpoints are explicit;
 it does not automatically finalize the parent, wake it through a synthetic prompt,
 approve permissions or redispatch uncertain execution. Pending inbox items block
@@ -86,7 +106,7 @@ distribution using `node scripts/native-distribution.mjs <archive> --push`, then
 create the protocol manifest with `node scripts/release-protocol-manifest.mjs
 <archive> <nativeCommit>`. Attach the archive and manifest to the release.
 OpenCode 1 uses the release archive; OpenCode 2 uses
-`git+https://github.com/Shiyong-Tan/opencode-task-supervisor.git#package-v0.1.8`.
+`git+https://github.com/Shiyong-Tan/opencode-task-supervisor.git#package-v0.1.19`.
 The compiled Git payload excludes development scripts and development dependencies.
 Release 0.1.6 is a prerelease: its archive works locally but its direct download
 URL is not installable by the native OpenCode 2 package manager.

@@ -99,8 +99,9 @@ closeout/fault tests also pass. Linux/macOS live acceptance was not available.
 
 Global guidance was updated in AGENTS.md, researcher and the seven managed-command
 roles. These conditional rules preserve legacy behavior when the native status
-capability is absent. Package versions stay unchanged; no release or live service
-restart is part of this implementation.
+capability is absent. The implementation kept package versions unchanged; release
+0.1.19 distributes it. Updating an already loaded plugin requires an idle service
+reload; active services are not restarted as part of publication.
 
 Final checks: 199 plugin tests; 278 GUI suites / 2,196 tests; extension compilation,
 Webview bundle/size checks and deterministic build; Windows closeout/churn and
