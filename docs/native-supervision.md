@@ -15,6 +15,16 @@ Uncertain ownership fails closed. A child may start before the parent's tool
 returns, so the wrapped native progress boundary and bounded transcript reads
 must establish the binding before supervisor_run proceeds.
 
+Sequential reuse of one child across different prompt roots is resolved by
+replaying the signed invocation identities against native tool call metadata
+and terminal report boundaries. Earlier completed periods are removed before
+resolving the requested report; later invocations cannot steal an older report.
+The reader is bounded to 4096 records, requires the relevant dispatch history,
+and rejects overlapping roots, missing calls, duplicate reports and mismatched
+child metadata. It never substitutes the current user's prompt or guesses from
+titles, message text or timestamps. This is ownership proof only, not evidence
+that a process stopped or that a failed dispatch may be retried.
+
 Native lifecycle and process health are separate. Idle alone, an absent job,
 parent final, zero CPU or a cancellation acknowledgement never proves descendant
 completion or process-tree termination. Existing legacy tasks keep their owner.

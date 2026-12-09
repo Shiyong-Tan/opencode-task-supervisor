@@ -32,6 +32,22 @@ async function fixture(){
   return {directory,ledger,nativeApi,legacyApi,clock,supervisor,native,ctx,port,sent,cancelled,close:async()=>{native.dispose();await rm(directory,{recursive:true,force:true});}};
 }
 const input={agent:'coder',description:'Implement parser',prompt:'Authorized fixture'};
+
+test('a completion after sequential child reuse retains its original root through a newer user prompt and reload',async()=>{
+  const f=await fixture();try{
+    const a=await f.native.prepare(input,f.ctx);await f.native.bind(a,'ses_child',f.ctx.signal);await f.native.finish(a.taskId,true);
+    const aCall={id:a.assistantId,type:'assistant',content:[{type:'tool',id:a.callId,name:'subagent',state:{metadata:{sessionID:'ses_child'}}}]};
+    const b={...f.ledger.snapshot().invocations[0]!,taskId:'task_B',attemptId:'attempt_B',rootId:'msg_B',assistantId:'msg_callB',callId:'call_B',settled:true};
+    await f.ledger.update(s=>{s.invocations[0]!.settled=true;s.invocations.push(b);});
+    f.nativeApi.rows.set('ses_parent',[{id:'msg_A',type:'user'},aCall,
+      {id:'msg_reportA',type:'synthetic',metadata:{source:'subagent',childID:'ses_child',state:'completed'}},
+      {id:'msg_B',type:'user'},{id:b.assistantId,type:'assistant',content:[{type:'tool',id:b.callId,name:'subagent',state:{metadata:{sessionID:'ses_child'}}}]},
+      {id:'msg_C',type:'user'},{id:'msg_reportB',type:'synthetic',metadata:{source:'subagent',childID:'ses_child',state:'completed'}},{id:'msg_next',type:'assistant'}]);
+    const reloaded=new NativeSupervision(await NativeLedger.load(f.directory,integration,key),f.nativeApi,new Supervisor(f.legacyApi,f.clock));
+    try{await reloaded.enable(f.port);const task=await reloaded.prepare(input,{...f.ctx,messageID:'msg_next',id:'call_next'});assert.equal(task.rootId,'msg_B');}
+    finally{reloaded.dispose();}
+  }finally{await f.close();}
+});
 test('native tool remains the only dispatcher; child ownership is durable before prompt/managed execution, duplicate identity cannot create another task',async()=>{
   const f=await fixture();try{
     let calls=0;

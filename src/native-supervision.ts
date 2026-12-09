@@ -1,6 +1,7 @@
 import { randomUUID, randomBytes,createHash } from 'node:crypto';
 import { NativeLedger, type NativeInvocation, type NativeAlert } from './native-ledger.ts';
 import { NativeTaskApi } from './native-task-api.ts';
+import { nativeReportOwner } from './native-report-owner.ts';
 import type { Supervisor } from './supervisor.ts';
 import type { Snapshot, Task } from './types.ts';
 import type { NativeReceipt } from './native-supervision-protocol.ts';
@@ -84,7 +85,8 @@ export class NativeSupervision {
           if(meta.source==='subagent'&&typeof meta.childID==='string'){
             const owners=this.ledger.snapshot().invocations.filter(t=>!t.joinedTo&&t.parentSessionId===parent&&t.childSessionId===meta.childID);
             const roots=new Set(owners.map(t=>t.rootId));if(roots.size===1)return owners[0]!.rootId;
-            throw Error('Native report attempt cannot be verified for reused child');
+            if(!owners.length)throw Error('Native report dispatch ownership missing');
+            return nativeReportOwner(this.api,parent,r.id,meta.childID,owners,signal);
           }
           if(meta.source==='supervisor')throw Error('Native exception root cannot be verified');
           return r.id; // An independent synthetic input owns itself, never the latest user.
