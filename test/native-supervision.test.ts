@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp,rm,readFile,writeFile } from 'node:fs/promises';
+import { mkdtemp,rm,readFile,writeFile,realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { NativeLedger } from '../src/native-ledger.ts';
@@ -21,7 +21,7 @@ class NativeApi extends NativeTaskApi {
   override async alertDelivery(_parent:string,id:string){return this.deliveries.get(id);}
 }
 async function fixture(){
-  const directory=await mkdtemp(join(tmpdir(),'native-supervision-')),ledger=await NativeLedger.load(directory,integration,key),nativeApi=new NativeApi(),legacyApi=new FakeApi(),clock=new FakeClock(),supervisor=new Supervisor(legacyApi,clock);
+  const directory=await realpath(await mkdtemp(join(tmpdir(),'native-supervision-'))),ledger=await NativeLedger.load(directory,integration,key),nativeApi=new NativeApi(),legacyApi=new FakeApi(),clock=new FakeClock(),supervisor=new Supervisor(legacyApi,clock);
   const native=new NativeSupervision(ledger,nativeApi,supervisor),sent:Record<string,unknown>[]=[],cancelled:string[]=[];
   const observe=legacyApi.observe.bind(legacyApi);legacyApi.observe=async id=>structuredClone(await observe(id));
   const port:NativeSessionPort={synthetic:async input=>{sent.push(input);const result={id:input.id,sessionID:input.sessionID,type:'synthetic',delivery:input.delivery,payload:{metadata:input.metadata}};nativeApi.deliveries.set(input.id,{queued:true,record:result});return result;},inbox:{cancel:async input=>{cancelled.push(input.inboxID);nativeApi.deliveries.delete(input.inboxID);}}};

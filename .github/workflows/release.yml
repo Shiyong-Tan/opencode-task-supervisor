@@ -8,6 +8,16 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Prepare repository-local temporary directories
+        shell: pwsh
+        run: |
+          $taskTmp = Join-Path $env:GITHUB_WORKSPACE '.lab/tmp'
+          $taskCache = Join-Path $env:GITHUB_WORKSPACE '.lab/npm-cache'
+          New-Item -ItemType Directory -Force $taskTmp, $taskCache | Out-Null
+          "TEMP=$taskTmp" >> $env:GITHUB_ENV
+          "TMP=$taskTmp" >> $env:GITHUB_ENV
+          "TMPDIR=$taskTmp" >> $env:GITHUB_ENV
+          "npm_config_cache=$taskCache" >> $env:GITHUB_ENV
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
