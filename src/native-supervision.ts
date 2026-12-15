@@ -73,7 +73,17 @@ export class NativeSupervision {
         if(typeof r.id!=='string'||seen.has(r.id))throw Error('Native transcript continuity unavailable');seen.add(r.id);
         if(r.id===assistant){if(r.type!=='assistant')throw Error('Native assistant mismatch');found=true;}
         if(!found)continue;
-        if(r.type==='user'&&!goalId)return r.id;
+        if(r.type==='user'&&!goalId){
+          // Append and hidden GUI status checks are separate native inputs.
+          // Only an independently registered user root in this session can
+          // own their alerts. Never route from user prose or a child prompt.
+          const task=(r.metadata as {ocUiTask?:{version?:unknown;sessionId?:unknown;taskId?:unknown}}|undefined)?.ocUiTask;
+          const root=task?.taskId;
+          if(task?.version===1&&task.sessionId===parent&&typeof root==='string'&&root!==r.id&&/^msg_[A-Za-z0-9_-]{1,176}$/.test(root)){
+            if(await this.api.hasGuiTask(parent,root))return root;
+          }
+          return r.id;
+        }
         if(r.type==='synthetic'){
           const alert=this.ledger.snapshot().alerts.find(a=>a.receipt.parentSessionId===parent&&a.receipt.messageId===r.id);
           if(alert)return alert.receipt.rootId;
@@ -110,8 +120,21 @@ export class NativeSupervision {
     if(!old&&running)throw Error('Running native child lacks original ownership');
     const baseline=(await this.api.messagePage(childId,undefined,signal)).data[0]?.id;
     const updated=await this.ledger.update(s=>{const t=s.invocations.find(t=>t.taskId===current.taskId)!;
+      // The job and baseline reads above can overlap another progress callback.
+      // Recheck inside the serialized ledger write, before publishing any owner.
+      if(t.childSessionId){
+        if(t.childSessionId!==childId)throw Error('Native child changed');
+        return structuredClone(t);
+      }
+      const live=s.invocations.filter(row=>row.childSessionId===childId&&!row.joinedTo&&!row.settled);
+      if(running){
+        const owner=live[0];
+        if(live.length!==1||!owner||owner.taskId!==old?.taskId||owner.parentSessionId!==t.parentSessionId||
+           owner.cancellation&&owner.cancellation!=='none')throw Error('Running native child ownership changed');
+        t.joinedTo=owner.taskId;
+      }else if(live.length)throw Error('Native child already owned');
       t.childSessionId=childId;if(typeof baseline==='string')t.baselineId=baseline;
-      if(old&&running)t.joinedTo=old.taskId;return structuredClone(t);});
+      return structuredClone(t);});
     if(!updated.joinedTo)this.supervisor.registry.adoptNative({...updated,childSessionId:childId});
     this.dirty.add(updated.joinedTo??updated.taskId);
   }
@@ -177,8 +200,8 @@ export class NativeSupervision {
     const parentJobs=await this.api.jobs(task.parentSessionId,signal);
     const own=parentJobs.filter(j=>j.kind==='subagent'&&j.childSessionID===task.childSessionId);
     if(own.length&&!invocation.jobSeen)await this.ledger.update(s=>{s.invocations.find(t=>t.taskId===task.taskId)!.jobSeen=true;});
-    const newRecords=snapshot.messageIds?.some(id=>id!==invocation.baselineId)&&(!invocation.baselineId||snapshot.messageIds?.includes(invocation.baselineId));
-    const afterBaseline=invocation.baselineId?snapshot.messageIds?.at(-1)!==invocation.baselineId:newRecords;
+    const latest=snapshot.messageIds?.at(-1);
+    const afterBaseline=!!latest&&latest!==invocation.baselineId;
     const uncertainProcess=invocation.commands?.some(c=>!c.stopped)&&this.supervisor.processEvidence?.(task)?.pending!==true;
     if(uncertainProcess){snapshot.process='unknown';snapshot.processReviewNeeded=true;}
     if(invocation.submission!=='accepted'||!afterBaseline||uncertainProcess||jobs.some(j=>j.status==='running')||own.some(j=>j.status==='running')){

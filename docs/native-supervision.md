@@ -15,6 +15,12 @@ Uncertain ownership fails closed. A child may start before the parent's tool
 returns, so the wrapped native progress boundary and bounded transcript reads
 must establish the binding before supervisor_run proceeds.
 
+A GUI append or internal status review carries its original task in native user
+metadata. The supervisor verifies the original user record in the same session
+before recording the root. Native job checks and transcript reads can overlap,
+so the ledger rechecks exclusive child ownership inside its serialized write.
+An empty observation cannot prove that a reused child advanced past its baseline.
+
 Sequential reuse of one child across different prompt roots is resolved by
 replaying the signed invocation identities against native tool call metadata
 and terminal report boundaries. Earlier completed periods are removed before

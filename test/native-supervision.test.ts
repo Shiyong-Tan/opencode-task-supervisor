@@ -350,3 +350,54 @@ test('cancellation rechecks stop after removing owned queued followups',async()=
   assert.equal(cleared,true);assert.equal(result.safeToRetry,true);assert.deepEqual(result.queuedInputs,{cancelledIds:['msg_ownFollowup'],retainedIds:[]});
  }finally{await f.close();}
 });
+
+test('GUI append and status review dispatch retain the registered original task across pages',async()=>{
+  const f=await fixture();try{
+    const metadata={ocUiTask:{version:1,sessionId:'ses_parent',taskId:'msg_original'}};
+    for(const id of ['msg_append','msg_ui_review_'+'a'.repeat(32)]){
+      f.nativeApi.rows.set('ses_parent',[{id:'msg_original',type:'user',metadata},
+        ...Array.from({length:7},(_,i)=>({id:'msg_other'+i,type:'user'})),
+        {id,type:'user',metadata},{id:f.ctx.messageID,type:'assistant'}]);
+      const t=await f.native.prepare(input,{...f.ctx,id:'call_'+id});
+      assert.equal(t.rootId,'msg_original');
+    }
+  }finally{await f.close();}
+});
+test('unregistered or foreign GUI metadata cannot redirect a native dispatch',async()=>{
+  const f=await fixture();try{
+    for(const sessionId of ['ses_parent','ses_foreign']){
+      const metadata={ocUiTask:{version:1,sessionId,taskId:'msg_unregistered'}};
+      f.nativeApi.rows.set('ses_parent',[{id:'msg_unregistered',type:'user'},
+        {id:'msg_current',type:'user',metadata},{id:f.ctx.messageID,type:'assistant'}]);
+      const t=await f.native.prepare(input,{...f.ctx,id:'call_'+sessionId});
+      assert.equal(t.rootId,'msg_current');
+    }
+  }finally{await f.close();}
+});
+
+test('concurrent first bindings never persist two owners for the same child',async()=>{
+  const f=await fixture();try{
+    const a=await f.native.prepare(input,f.ctx);
+    const b=await f.native.prepare(input,{...f.ctx,id:'second_call'});
+    let release!:()=>void;const gate=new Promise<void>(resolve=>{release=resolve;});
+    const page=f.nativeApi.messagePage.bind(f.nativeApi);let readers=0;
+    f.nativeApi.messagePage=async(...args)=>{
+      if(args[0]==='ses_child'){if(++readers===2)release();await gate;}
+      return page(...args);
+    };
+    const attempts=await Promise.allSettled([a,b].map(row=>f.native.bind(row,'ses_child',f.ctx.signal)));
+    assert.equal(attempts.filter(r=>r.status==='fulfilled').length,1);
+    const persisted=await NativeLedger.load(f.directory,integration,key);
+    assert.equal(persisted.snapshot().invocations.filter(i=>i.childSessionId==='ses_child'&&!i.joinedTo).length,1);
+    assert.equal(f.supervisor.registry.all().length,1);
+  }finally{await f.close();}
+});
+test('a reused child with no observed messages cannot complete from an old baseline',async()=>{
+  const f=await fixture();try{
+    f.nativeApi.rows.set('ses_child',[{type:'idle',id:'msg_old'}]);
+    const a=await f.native.prepare(input,f.ctx);await f.native.bind(a,'ses_child',f.ctx.signal);await f.native.finish(a.taskId,true);
+    f.legacyApi.snapshots.set('ses_child',snapshot('ses_child',{status:'idle',terminal:'completed',messageIds:[]}));
+    await f.supervisor.observe(a.taskId,'ses_parent');
+    assert.equal(f.supervisor.registry.get(a.taskId,'ses_parent').phase,'active');
+  }finally{await f.close();}
+});
