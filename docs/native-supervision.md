@@ -76,6 +76,22 @@ process launch. Invalid input cannot create a phantom execution claim. Cancellat
 is persisted before native interruption. Progress fingerprints/wall timestamps
 prevent reload of unchanged evidence from becoming new progress.
 
+The working ledger accepts existing signed v1 records. Crossing 256 calls
+triggers housekeeping. Only accepted, settled owners with verified stopped
+commands, no uncertain cancellation and fully resolved deliveries can retire.
+Joined calls retire with their owner. The normal target retains up to 128
+recent eligible owners. Alert and byte pressure can release older history
+sooner. Protected work stays live even above 256 calls. The 2 MiB working
+file limit still applies when no more records can safely retire.
+
+Compact history pages retain the identities needed to reject duplicate calls,
+route late reports from reused children and verify old exception roots. They
+omit process details, titles and recovery notes. Each page is written before
+its digest becomes reachable from the signed ledger. Reload verifies the
+chain and ignores unreferenced pages. Keep the ledger and its history files
+together. Older plugin versions cannot verify a ledger after first archival.
+Archived tasks leave the live registry and the normal task status list.
+
 The shared runtime reconciles process samples internally. Native task reads are
 single-flight, normally every ten seconds, with event-driven reads capped at one
 per task per three seconds. There are no healthy model heartbeats or completion

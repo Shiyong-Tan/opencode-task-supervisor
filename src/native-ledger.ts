@@ -2,6 +2,7 @@ import { mkdir, open, realpath, rename, readFile, unlink, stat } from 'node:fs/p
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { nativeSignatureCodec, parseNativeReceipt, type NativeReceipt } from './native-supervision-protocol.ts';
+import { NativeHistory, isDigest } from './native-history.ts';
 
 export interface NativeInvocation {
   taskId: string; attemptId: string; parentSessionId: string; rootId: string;
@@ -28,12 +29,14 @@ export interface NativeAlert {
   recoveryAction?:'observe'|'cancel_requested'|'blocked';
   recoveryReason?:string;
 }
-interface State { schemaVersion: 1; invocations: NativeInvocation[]; alerts: NativeAlert[] }
+interface State { schemaVersion: 1; invocations: NativeInvocation[]; alerts: NativeAlert[]; historyHead?:string }
+const maxBytes=2*1024*1024;
 const id = (v: unknown) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,180}$/.test(v);
 const obj = (v: unknown): Record<string, unknown> => { if (!v || typeof v !== 'object' || Array.isArray(v)) throw Error('Invalid native ledger'); return v as Record<string, unknown>; };
 function parse(value: unknown): State {
   const r = obj(value);
-  if (r.schemaVersion !== 1 || !Array.isArray(r.invocations) || !Array.isArray(r.alerts) || r.invocations.length > 256 || r.alerts.length > 1024) throw Error('Native ledger bound');
+  if (r.schemaVersion !== 1 || !Array.isArray(r.invocations) || !Array.isArray(r.alerts) ||
+      (r.historyHead!==undefined&&!isDigest(r.historyHead))) throw Error('Invalid native ledger schema');
   const invocations = r.invocations.map(v => {
     const t = obj(v);
     if (['taskId','attemptId','parentSessionId','rootId','assistantId','callId','agent'].some(k => !id(t[k])) ||
@@ -64,7 +67,26 @@ function parse(value: unknown): State {
   for(const a of alerts)if(a.recoveryOf&&!alerts.some(origin=>origin.receipt.alertId===a.recoveryOf&&!origin.recoveryOf&&origin.receipt.taskId===a.receipt.taskId&&origin.receipt.attemptId===a.receipt.attemptId&&origin.receipt.rootId===a.receipt.rootId))throw Error('Foreign native recovery episode');
   const recoveries=alerts.filter(a=>a.recoveryOf).map(a=>a.recoveryOf+':'+a.recoveryStep);
   if(new Set(recoveries).size!==recoveries.length)throw Error('Duplicate native recovery checkpoint');
-  return {schemaVersion:1,invocations,alerts};
+  return {schemaVersion:1,invocations,alerts,...(r.historyHead?{historyHead:r.historyHead}:{})};
+}
+
+// 256 is a maintenance threshold, never a lifetime limit. Retire owners
+// together with their followups, only after all process and delivery evidence
+// is final. In-flight callbacks may still be finishing a submission.
+function retirement(state:State,pressure:boolean){
+  const groups=new Set(state.invocations.filter(t=>!t.joinedTo&&t.settled&&t.childSessionId).map(t=>t.taskId));
+  const owners=new Map(state.invocations.map(t=>[t.taskId,t.joinedTo??t.taskId]));
+  for(const t of state.invocations){
+    if(t.submission!=='accepted'||t.commands?.some(c=>!c.stopped)||t.cancellation==='requested'||t.cancellation==='unknown')
+      groups.delete(t.joinedTo??t.taskId);
+  }
+  for(const a of state.alerts)if(!a.resolved||!['handled','dropped'].includes(a.state))
+    groups.delete(owners.get(a.receipt.taskId)!);
+  // Leave space even when most slots are occupied by protected work.
+  const count=pressure?groups.size:Math.max(0,groups.size-128,state.invocations.length-256);
+  const retire=new Set([...groups].slice(0,count));
+  const retired=(id:string)=>retire.has(owners.get(id)!);
+  return {retired,rows:state.invocations.filter(t=>retired(t.taskId)),alerts:state.alerts.filter(a=>retired(a.receipt.taskId))};
 }
 
 /** The only writer of durable native ownership/outbox state. All commits are serialized. */
@@ -73,7 +95,9 @@ export class NativeLedger {
   private tail: Promise<unknown> = Promise.resolve();
   private readonly codec;
   private readonly receipts;
+  private readonly history:NativeHistory;
   private constructor(readonly directory: string, readonly integrationId: string, key: string) {
+    this.history=new NativeHistory(directory);
     this.codec = nativeSignatureCodec(integrationId,key,'ledger',parse);
     this.receipts = nativeSignatureCodec(integrationId,key,'receipt',parseNativeReceipt);
   }
@@ -82,21 +106,46 @@ export class NativeLedger {
     if(await realpath(directory)!==directory)throw Error('Redirected native ledger');
     const ledger=new NativeLedger(directory,integrationId,key), path=join(directory,'ledger.json');
     try { if(await realpath(path)!==path)throw Error('Redirected native ledger');
-      const file=await open(path,'r'); try { if((await file.stat()).size>2*1024*1024)throw Error('Native ledger bound'); ledger.state=ledger.codec.decode(JSON.parse(await file.readFile('utf8'))); }finally{await file.close();}
+      const file=await open(path,'r'); try { if((await file.stat()).size>maxBytes)throw Error('Native ledger capacity exceeded'); ledger.state=ledger.codec.decode(JSON.parse(await file.readFile('utf8'))); }finally{await file.close();}
     }catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
     if(ledger.state.alerts.some(a=>a.receipt.integrationId!==integrationId))throw Error('Native ledger scope mismatch');
+    await ledger.history.load(ledger.state.historyHead);
     return ledger;
   }
+  reportOwners(parent:string,child:string){
+    const current=this.state.invocations.filter(t=>!t.joinedTo&&t.parentSessionId===parent&&t.childSessionId===child);
+    return structuredClone([...this.history.reports(parent,child),...current]);
+  }
+  alertRoot(parent:string,message:string){
+    return this.state.alerts.find(a=>a.receipt.parentSessionId===parent&&a.receipt.messageId===message)?.receipt.rootId
+      ??this.history.alertRoot(parent,message);
+  }
   snapshot(): State { return structuredClone(this.state); }
+  archived(parentSessionId:string,assistantId:string,callId:string){
+    return this.history.has({parentSessionId,assistantId,callId});
+  }
   async update<T>(change:(state:State)=>T):Promise<T>{
     const work=this.tail.then(async()=>{
       const next=this.snapshot(),result=change(next),validated=parse(next);
-      const encoded=JSON.stringify(this.codec.encode(validated));if(Buffer.byteLength(encoded)>2*1024*1024)throw Error('Native ledger capacity exceeded');
+      if(validated.historyHead!==this.state.historyHead)throw Error('Invalid native history change');
+      if(validated.invocations.some(t=>this.history.has(t)))throw Error('Native invocation already attempted; never redispatch');
       if(await realpath(this.directory)!==this.directory)throw Error('Redirected native ledger');
+      const pressure=validated.alerts.length>1024||Buffer.byteLength(JSON.stringify(validated))>maxBytes*.75;
+      let archive;
+      if(pressure||validated.invocations.length>256){
+        const batch=retirement(validated,pressure);
+        if(batch.rows.length){
+          archive=await this.history.stage(validated.historyHead,batch.rows,batch.alerts);
+          validated.historyHead=archive.head;
+          validated.invocations=validated.invocations.filter(t=>!batch.retired(t.taskId));
+          validated.alerts=validated.alerts.filter(a=>!batch.retired(a.receipt.taskId));
+        }
+      }
+      const encoded=JSON.stringify(this.codec.encode(validated));if(Buffer.byteLength(encoded)>maxBytes)throw Error('Native ledger capacity exceeded');
       const path=join(this.directory,'ledger.json'),tmp=join(this.directory,'ledger-'+randomUUID()+'.next');
       const file=await open(tmp,'wx',0o600);
       try{try{await file.writeFile(encoded);await file.sync();}finally{await file.close();}
-        await rename(tmp,path);this.state=validated;return result;
+        await rename(tmp,path);archive?.commit();this.state=validated;return result;
       }finally{await unlink(tmp).catch(e=>{if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;});}
     });this.tail=work.catch(()=>undefined);return work;
   }

@@ -1,10 +1,10 @@
-import type { NativeInvocation } from './native-ledger.ts';
+import type { ReportOwner } from './native-history.ts';
 import type { NativeTaskApi } from './native-task-api.ts';
 
 /** Resolve sequential reuse using signed calls and native report boundaries.
  * Never substitute the current user or choose the newest historical root. */
 export async function nativeReportOwner(api:NativeTaskApi,parent:string,reportId:string,child:string,
-  owners:readonly NativeInvocation[],signal:AbortSignal):Promise<string>{
+  owners:readonly ReportOwner[],signal:AbortSignal):Promise<string>{
   const records:Record<string,unknown>[]=[],seen=new Set<string>(),missing=new Set(owners.map(t=>t.assistantId));
   let cursor:string|undefined,found=false;
   for(let page=0;page<4096;page++){
@@ -21,7 +21,7 @@ export async function nativeReportOwner(api:NativeTaskApi,parent:string,reportId
     cursor=batch.next;
   }
   if(!found||missing.size)throw Error('Native report dispatch history incomplete');
-  const pending=new Map<string,NativeInvocation>();
+  const pending=new Map<string,ReportOwner>();
   for(const record of records.reverse()){
     if(record.type==='assistant')for(const invocation of owners.filter(t=>t.assistantId===record.id)){
       const content=Array.isArray(record.content)?record.content:[];

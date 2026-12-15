@@ -55,6 +55,7 @@ export class NativeSupervision {
     // be waiting for setup itself. Probe reads at first use, before native dispatch.
     this.capability??=this.api.probe();
     try{await this.capability;}catch(error){this.capability=undefined;throw error;}
+    if(this.ledger.archived(ctx.sessionID,ctx.messageID,ctx.id))throw Error('Native invocation already attempted; never redispatch');
     const prior=this.ledger.snapshot().invocations.find(t=>same(t,ctx));if(prior)return prior;
     const data=object(input);
     if(typeof data.agent!=='string'||typeof data.description!=='string')throw Error('Native subagent role and title required');
@@ -63,7 +64,16 @@ export class NativeSupervision {
     const rootId=await this.rootBefore(ctx.sessionID,ctx.messageID,ctx.signal);
     const value:NativeInvocation={taskId:randomUUID(),attemptId:randomUUID(),parentSessionId:ctx.sessionID,rootId,assistantId:ctx.messageID,callId:ctx.id,
       agent:data.agent,title:data.description.replace(/[\x00-\x1f\x7f]/g,' ').slice(0,500)||'Native subagent',submission:'prepared',jobSeen:false,settled:false};
-    return this.ledger.update(s=>{const prior=s.invocations.find(t=>same(t,ctx));if(prior)return prior;s.invocations.push(value);return value;});
+    const prepared=await this.ledger.update(s=>{const prior=s.invocations.find(t=>same(t,ctx));if(prior)return prior;s.invocations.push(value);return value;});
+    this.retireArchived();
+    return prepared;
+  }
+  private retireArchived(){
+    for(const t of this.supervisor.registry.all()){
+      if(!t.native||t.phase!=='terminal'||!this.ledger.archived(t.parentSessionId,t.native.assistantId,t.native.callId))continue;
+      this.supervisor.registry.retireNative(t);
+      this.dirty.delete(t.taskId);this.lastRead.delete(t.taskId);
+    }
   }
   private async rootBefore(parent:string,assistant:string,signal:AbortSignal):Promise<string>{
     let cursor:string|undefined,found=false,goalId:string|undefined;const seen=new Set<string>();
@@ -85,8 +95,8 @@ export class NativeSupervision {
           return r.id;
         }
         if(r.type==='synthetic'){
-          const alert=this.ledger.snapshot().alerts.find(a=>a.receipt.parentSessionId===parent&&a.receipt.messageId===r.id);
-          if(alert)return alert.receipt.rootId;
+          const root=this.ledger.alertRoot(parent,r.id);
+          if(root)return root;
           const meta=object(r.metadata??{});
           if(meta.source==='goal'&&typeof meta.goalID==='string'){
             if(!goalId)goalId=meta.goalID;
@@ -95,7 +105,7 @@ export class NativeSupervision {
           }
           if(goalId)continue;
           if(meta.source==='subagent'&&typeof meta.childID==='string'){
-            const owners=this.ledger.snapshot().invocations.filter(t=>!t.joinedTo&&t.parentSessionId===parent&&t.childSessionId===meta.childID);
+            const owners=this.ledger.reportOwners(parent,meta.childID);
             const roots=new Set(owners.map(t=>t.rootId));if(roots.size===1)return owners[0]!.rootId;
             if(!owners.length)throw Error('Native report dispatch ownership missing');
             return nativeReportOwner(this.api,parent,r.id,meta.childID,owners,signal);
@@ -221,12 +231,18 @@ export class NativeSupervision {
     if(!this.available)return;const now=Date.now(),all=now>=this.nextRead;if(all)this.nextRead=now+10000;
     const tasks=this.supervisor.registry.all().filter(t=>t.native&&t.phase!=='terminal'&&(all||this.dirty.has(t.taskId))&&now-(this.lastRead.get(t.taskId)??0)>=3000);
     for(let i=0;i<tasks.length;i+=4)await Promise.all(tasks.slice(i,i+4).map(async t=>{this.dirty.delete(t.taskId);this.lastRead.set(t.taskId,now);await this.supervisor.observe(t.taskId,t.parentSessionId);}));
-    const native=this.supervisor.registry.all().filter(t=>t.native);
-    const settled=native.filter(t=>t.phase==='terminal'&&!this.ledger.snapshot().invocations.find(row=>row.taskId===t.taskId)?.settled);
+    const state=this.ledger.snapshot();
+    const unsettled=new Set(state.invocations.filter(t=>!t.settled).map(t=>t.taskId));
+    const pending=new Set(state.alerts.filter(a=>!a.resolved).map(a=>a.receipt.taskId));
+    const native=this.supervisor.registry.all().filter(t=>t.native&&(unsettled.has(t.taskId)||pending.has(t.taskId)));
+    const settled=native.filter(t=>t.phase==='terminal'&&unsettled.has(t.taskId));
     if(settled.length)await this.settle(settled);
     for(const task of native)await this.alert(task);
+    this.retireArchived();
   }
-  private settle(tasks:Task[]){return this.ledger.update(s=>{for(const task of tasks){const t=s.invocations.find(row=>row.taskId===task.taskId)!;t.settled=true;
+  private settle(tasks:Task[]){return this.ledger.update(s=>{for(const task of tasks){const t=s.invocations.find(row=>row.taskId===task.taskId);
+    if(!t){if(task.native&&this.ledger.archived(task.parentSessionId,task.native.assistantId,task.native.callId))continue;throw Error('Native invocation unavailable');}
+    t.settled=true;
     if(task.outcome)t.outcome=task.outcome;if(task.result?.messageId)t.resultId=task.result.messageId;
   }});}
   private async alert(task:Task){
@@ -301,16 +317,18 @@ export class NativeSupervision {
   async status(parent:string,taskId?:string,assistant?:string){
     const rows=this.ledger.snapshot().invocations.filter(t=>(t.parentSessionId===parent||t.childSessionId===parent)&&!t.joinedTo&&(!taskId||t.taskId===taskId));
     if(taskId&&!rows.length)throw Error('Native task not owned by this parent');
-    for(const t of rows)if(t.childSessionId)await this.supervisor.observe(t.taskId,t.parentSessionId);
+    for(const t of rows)if(t.childSessionId&&!t.settled&&!this.ledger.archived(t.parentSessionId,t.assistantId,t.callId))await this.supervisor.observe(t.taskId,t.parentSessionId);
     if(assistant){
       const input=await this.inputBefore(parent,assistant);
       const a=this.ledger.snapshot().alerts.find(a=>a.receipt.parentSessionId===parent&&a.receipt.messageId===input&&rows.some(t=>t.taskId===a.receipt.taskId));
-      if(a)await this.ledger.update(s=>{s.alerts.find(row=>row.receipt.alertId===a.receipt.alertId)!.inspectedBy=assistant;});
+      if(a)await this.ledger.update(s=>{const row=s.alerts.find(row=>row.receipt.alertId===a.receipt.alertId);if(row)row.inspectedBy=assistant;});
     }
-    return Promise.all(rows.map(async original=>{const t=this.ledger.snapshot().invocations.find(t=>t.taskId===original.taskId)!;
+    const current=this.ledger.snapshot();
+    const requested=new Set(rows.map(t=>t.taskId));
+    return Promise.all(current.invocations.filter(t=>requested.has(t.taskId)).map(async t=>{
       const result=t.childSessionId?this.supervisor.result(t.taskId,t.parentSessionId):undefined;
       const restored=!result?.result&&t.resultId&&t.outcome&&t.childSessionId?{messageId:t.resultId,outcome:t.outcome,text:await this.api.result(t.childSessionId,t.resultId)}:undefined;
-      const alerts=this.ledger.snapshot().alerts.filter(a=>a.receipt.taskId===t.taskId),latest=alerts.at(-1);
+      const alerts=current.alerts.filter(a=>a.receipt.taskId===t.taskId),latest=alerts.at(-1);
       const diagnostics=taskId&&t.childSessionId?await inspectNativeRecovery(this.api,t.parentSessionId,t.childSessionId,this.recoveryNow()).catch(()=>({available:false})):undefined;
       return {...t,...result,...(restored?{result:restored}:{}),diagnostics,
         recovery:latest?{...recoveryCheckpoint(latest,this.recoveryNow()),restartAllowed:result?.safeToRetry===true,

@@ -37,6 +37,88 @@ async function fixture(recoveryNow?:()=>number){
 }
 const input={agent:'coder',description:'Implement parser',prompt:'Authorized fixture'};
 
+const historical=(i:number)=>({
+  taskId:'task_'+i,attemptId:'attempt_'+i,parentSessionId:'ses_parent',rootId:'msg_root_'+i,
+  assistantId:'msg_assistant_'+i,callId:'call_'+i,childSessionId:'ses_child_'+i,
+  title:'Finished',agent:'coder',submission:'accepted' as const,jobSeen:true,settled:true
+});
+
+test('a full v1 ledger admits the 257th dispatch, preserves late reports and rejects replay after reload',async()=>{
+  const f=await fixture();try{
+    await f.ledger.update(s=>s.invocations.push(...Array.from({length:256},(_,i)=>historical(i))));
+    const native=new NativeSupervision(await NativeLedger.load(f.directory,integration,key),f.nativeApi,new Supervisor(f.legacyApi,f.clock));
+    try{
+      await native.enable(f.port);
+      let count=0;
+      const run=native.wrap(async()=>{count++;return {content:'ok',metadata:{sessionID:'ses_child'}};});
+      await run(input,f.ctx);
+      await native.tick();
+      assert.equal(count,1);
+      const state=native.ledger.snapshot();
+      assert.equal(state.invocations.length,129);
+      assert.equal(native.supervisor.registry.all().length,129);
+      assert.equal(state.invocations.at(-1)?.childSessionId,'ses_child');
+      assert.ok(state.historyHead);
+      const restored=await NativeLedger.load(f.directory,integration,key);
+      const later=new NativeSupervision(restored,f.nativeApi,new Supervisor(f.legacyApi,f.clock));
+      try{
+        await later.enable(f.port);
+        const old=historical(0);
+        f.nativeApi.rows.set('ses_parent',[{id:old.rootId,type:'user'},{id:old.assistantId,type:'assistant'},
+          {id:'msg_late',type:'synthetic',metadata:{source:'subagent',childID:old.childSessionId,state:'completed'}},
+          {id:'msg_follow',type:'assistant'}]);
+        await assert.rejects(later.wrap(async()=>{count++;return {content:'duplicate'};})(input,
+          {...f.ctx,messageID:old.assistantId,id:old.callId}),/already attempted/);
+        assert.equal(count,1);
+        assert.equal((await later.prepare(input,{...f.ctx,messageID:'msg_follow',id:'call_follow'})).rootId,old.rootId);
+      }finally{later.dispose();}
+      await writeFile(join(restored.directory,'history-'+state.historyHead+'.json'),'{}');
+      await assert.rejects(NativeLedger.load(f.directory,integration,key),/history integrity/);
+    }finally{native.dispose();}
+  }finally{await f.close();}
+});
+
+test('retirement keeps live families, unknown submissions, unverified stops and unresolved alerts',async()=>{
+  const f=await fixture();try{
+    const rows=Array.from({length:256},(_,i)=>historical(i));
+    const alert=(i:number)=>({receipt:{schemaVersion:1 as const,integrationId:integration,parentSessionId:'ses_parent',
+      rootId:'msg_root_'+i,assistantId:'msg_assistant_'+i,callId:'call_'+i,childSessionId:'ses_child_'+i,
+      taskId:'task_'+i,attemptId:'attempt_'+i,alertId:'alert_'+i,messageId:'msg_alert_'+i},
+      state:'handled' as const,health:'suspected_stall',resolved:i===6});
+    await f.ledger.update(s=>{
+      s.invocations.push(...rows);
+      s.invocations[0]!.settled=false;
+      Object.assign(s.invocations[1]!,{settled:false,joinedTo:'task_0',childSessionId:'ses_child_0'});
+      s.invocations[2]!.commands=[{callId:'cmd',stopped:false}];
+      s.invocations[3]!.submission='unknown';
+      Object.assign(s.invocations[5]!,{settled:false,joinedTo:'task_4',childSessionId:'ses_child_4'});
+      s.alerts.push(alert(6),alert(7));
+    });
+    await f.ledger.update(s=>s.invocations.push(historical(256)));
+    await f.ledger.update(s=>s.invocations.push(...Array.from({length:180},(_,i)=>historical(i+257))));
+    const restored=await NativeLedger.load(f.directory,integration,key);
+    const state=restored.snapshot(),ids=new Set(state.invocations.map(t=>t.taskId));
+    for(const i of [0,1,2,3,7])assert.ok(ids.has('task_'+i));
+    for(const i of [4,5,6])assert.ok(!ids.has('task_'+i));
+    assert.deepEqual(state.alerts.map(a=>a.receipt.alertId),['alert_7']);
+    assert.equal(restored.alertRoot('ses_parent','msg_alert_6'),'msg_root_6');
+    assert.equal(restored.alertRoot('ses_other','msg_alert_6'),undefined);
+    assert.equal(restored.reportOwners('ses_parent','ses_child_4').length,1);
+    assert.equal(restored.reportOwners('ses_parent','ses_child_175')[0]?.rootId,'msg_root_175');
+    assert.equal(restored.reportOwners('ses_other','ses_child_4').length,0);
+  }finally{await f.close();}
+});
+
+test('more than 256 live tasks remain intact and can settle',async()=>{
+  const f=await fixture();try{
+    await f.ledger.update(s=>s.invocations.push(...Array.from({length:260},(_,i)=>({...historical(i),settled:false}))));
+    const ledger=await NativeLedger.load(f.directory,integration,key);
+    assert.equal(ledger.snapshot().invocations.length,260);
+    await ledger.update(s=>{for(const t of s.invocations)t.settled=true;});
+    assert.equal(ledger.snapshot().invocations.length,128);
+  }finally{await f.close();}
+});
+
 test('native asynchronous dispatch forwards process guidance without mutating the caller input or duplicating dispatch',async()=>{
   const f=await fixture();try{
     let calls=0;

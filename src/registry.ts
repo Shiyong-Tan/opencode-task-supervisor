@@ -20,6 +20,11 @@ export class Registry {
     return task;
   }
   all(): Task[] { return [...this.tasks.values()]; }
+  retireNative(task:Task){
+    // Keep the child reservation for legacy attach(). Native reuse is proven
+    // separately from the signed dispatch history.
+    if(task.native&&task.phase==='terminal'&&this.tasks.get(task.taskId)===task)this.tasks.delete(task.taskId);
+  }
   adoptNative(value: { taskId: string; attemptId: string; parentSessionId: string; childSessionId: string;
     rootId: string; assistantId: string; callId: string; title: string; agent: string; settled?: boolean }): Task {
     const existing = this.tasks.get(value.taskId);
