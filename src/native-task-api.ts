@@ -3,6 +3,13 @@ const object=(v:unknown):Record<string,unknown>=>{if(!v||typeof v!=='object'||Ar
 const session=(v:string)=>{if(!/^ses_[A-Za-z0-9_-]{1,160}$/.test(v))throw Error('Invalid native task session');return encodeURIComponent(v);};
 export interface NativeJob { id:string; kind:string; sessionID:string; childSessionID?:string; status:'running'|'completed'|'error'|'cancelled'; started:number }
 export class NativeTaskApi extends V2ObservationApi {
+  async hasGuiTask(parent:string,root:string):Promise<boolean>{
+    if(!/^msg_[A-Za-z0-9_-]{1,176}$/.test(root))throw Error('Invalid native task root');
+    const r=object(object(await this.read(`/api/session/${session(parent)}/message/${root}`,AbortSignal.timeout(5000))).data);
+    if(r.id!==root)throw Error('Native task root identity mismatch');
+    const task=(r.metadata as {ocUiTask?:{version?:unknown;sessionId?:unknown;taskId?:unknown}}|undefined)?.ocUiTask;
+    return r.type==='user'&&task?.version===1&&task.sessionId===parent&&task.taskId===root;
+  }
   async session(id:string,signal=AbortSignal.timeout(5000)){
     const data=object(object(await this.read(`/api/session/${session(id)}`,signal)).data);
     if(data.id!==id||!this.matchesWorkspace(object(data.location).directory))throw Error('Native task workspace mismatch');return data;

@@ -141,3 +141,24 @@ permission failure, reload with lost process handles, and deduplicated queued
 exceptions. Native lifecycle and managed process-stop evidence remain separate.
 The GUI also separates display-receipt versions from liveness fingerprints, so
 refreshing CPU labels cannot indefinitely postpone an unresponsive prompt review.
+
+
+## Scoped stall inspection requests
+
+Stall exceptions use queue delivery with resume=true: an idle main agent can wake,
+while a busy agent receives the inspection at its native queued input boundary.
+Each request identifies the immutable original root, native task, attempt and child,
+asks for supervisor_native_status before action, and requires the same alert's
+inspection before acknowledgement. It does not interrupt a later prompt or launch
+replacement work automatically. One exception is sent per health episode; lost
+submission acknowledgement never causes an automatic duplicate model request.
+
+Before attaching private GUI routing instructions, Supervisor reads the exact
+original root and verifies its registered ocUiTask metadata. Goal, non-GUI and
+unavailable-context inputs receive no invented GUI task. The signed receipt
+remains the notification's authority. Verified GUI alerts repeat the original
+reply-to marker and per-agent file-report contract, including on follow-ups,
+without asking the main agent to merge child file lists. The GUI's existing
+association resolver returns marked inspection replies to the original prompt.
+Recovery, cancellation, task/attempt replacement and delivery-root mismatches
+are checked around the asynchronous context read and native queue handoff.

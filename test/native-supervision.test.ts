@@ -18,6 +18,7 @@ class NativeApi extends NativeTaskApi {
   override async session(id:string){return {id,parentID:id==='ses_parent'?undefined:'ses_parent',location:{directory:process.cwd()}};}
   override async messagePage(id:string,cursor?:string,_signal?:AbortSignal,limit=6){const data=[...(this.rows.get(id)??[])].reverse(),offset=Number(cursor??0),rows=data.slice(offset,offset+limit);return {data:rows,...(offset+rows.length<data.length?{next:String(offset+rows.length)}:{})};}
   override async jobs(id:string){return this.jobRows.filter(j=>j.sessionID===id||j.childSessionID===id);}
+  override async hasGuiTask(parent:string,root:string){const row=this.rows.get(parent)?.find(r=>r.id===root);const task=(row?.metadata as {ocUiTask?:{version:number;sessionId:string;taskId:string}}|undefined)?.ocUiTask;return row?.type==='user'&&task?.version===1&&task.sessionId===parent&&task.taskId===root;}
   override async alertDelivery(_parent:string,id:string){return this.deliveries.get(id);}
 }
 async function fixture(){
@@ -95,6 +96,63 @@ test('A exception queues during B/C; reload and duplicate ticks do not resubmit,
     await f.native.acknowledge('ses_parent',notice.receipt.alertId,'msg_alertReply');assert.equal(f.ledger.snapshot().alerts[0]!.state,'handled');
     const reloaded=new NativeSupervision(await NativeLedger.load(f.directory,integration,key),f.nativeApi,new Supervisor(f.legacyApi,f.clock));
     await reloaded.enable(f.port);await reloaded.tick();assert.equal(f.sent.length,1);reloaded.dispose();
+  }finally{await f.close();}
+});
+
+test('a stalled GUI task queues the original A routing block during B/C and rejects a swapped delivery root',async()=>{
+  const f=await fixture();try{
+    f.nativeApi.rows.get('ses_parent')![0]!.metadata={ocUiTask:{version:1,sessionId:'ses_parent',taskId:'msg_A'}};
+    const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);
+    f.nativeApi.rows.get('ses_parent')!.push({id:'msg_B',type:'user'},{id:'msg_C',type:'user'});
+    await f.supervisor.observe(t.taskId,'ses_parent');f.clock.time=400000;await f.native.tick();
+    const sent=f.sent[0]!,text=String(sent.text),meta=sent.metadata as Record<string,unknown>;
+    assert.equal(sent.delivery,'queue');assert.equal(sent.resume,true);
+    assert.match(text,/<oc-ui-internal>/);assert.match(text,/<!-- oc-ui:reply-to=msg_A -->/);
+    assert.match(text,/supervisor_native_status/);assert.match(text,/same original task ID/);
+    assert.match(text,/oc-ui:files=/);assert.doesNotMatch(text,/reply-to=msg_[BC]/);
+    assert.deepEqual(meta.ocUiTask,{version:1,sessionId:'ses_parent',taskId:'msg_A'});
+    assert.equal(meta.taskId,t.taskId);assert.equal(meta.attemptId,t.attemptId);
+    const alert=f.ledger.snapshot().alerts[0]!;
+    const delivery=f.nativeApi.deliveries.get(alert.receipt.messageId)!;
+    ((delivery.record.payload as {metadata:Record<string,unknown>}).metadata).rootId='msg_C';
+    await assert.rejects(f.native.tick(),/identity mismatch/);assert.equal(f.sent.length,1);
+  }finally{await f.close();}
+});
+
+test('recovery during GUI context lookup cancels the pending alert before submission',async()=>{
+  const f=await fixture();try{
+    const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);
+    f.nativeApi.hasGuiTask=async()=>{f.supervisor.registry.get(t.taskId,'ses_parent').health='running';return true;};
+    await f.supervisor.observe(t.taskId,'ses_parent');f.clock.time=400000;await f.native.tick();
+    assert.equal(f.sent.length,0);assert.equal(f.ledger.snapshot().alerts[0]!.state,'dropped');
+  }finally{await f.close();}
+});
+
+test('unavailable GUI context still notifies through signed ownership without inventing GUI metadata',async()=>{
+  const f=await fixture();try{
+    const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);
+    f.nativeApi.hasGuiTask=async()=>{throw Error('offline');};
+    await f.supervisor.observe(t.taskId,'ses_parent');f.clock.time=400000;await f.native.tick();
+    assert.equal(f.sent.length,1);assert.doesNotMatch(String(f.sent[0]!.text),/<oc-ui-internal>/);
+    assert.equal((f.sent[0]!.metadata as Record<string,unknown>).rootId,'msg_A');
+  }finally{await f.close();}
+});
+
+test('concurrent stall observations cannot create duplicate notification episodes',async()=>{
+  const f=await fixture();try{
+    const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);
+    await f.supervisor.observe(t.taskId,'ses_parent');f.clock.time=400000;await f.supervisor.observe(t.taskId,'ses_parent');
+    await Promise.all([f.native.tick(),f.native.tick()]);
+    assert.equal(f.sent.length,1);assert.equal(f.ledger.snapshot().alerts.length,1);
+  }finally{await f.close();}
+});
+
+test('recovery while persisting the signed receipt prevents a stale model wake-up',async()=>{
+  const f=await fixture();try{
+    const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);
+    const write=f.ledger.receipt.bind(f.ledger);f.ledger.receipt=async r=>{await write(r);f.supervisor.registry.get(t.taskId,'ses_parent').health='running';};
+    await f.supervisor.observe(t.taskId,'ses_parent');f.clock.time=400000;await f.native.tick();
+    assert.equal(f.sent.length,0);assert.equal(f.ledger.snapshot().alerts[0]!.state,'dropped');
   }finally{await f.close();}
 });
 test('ambiguous queued submission is durable and never automatically retried',async()=>{

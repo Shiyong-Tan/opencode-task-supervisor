@@ -1,0 +1,12 @@
+import type { NativeReceipt } from './native-supervision-protocol.ts';
+
+/** Routing instructions are display context; only the signed receipt grants ancestry. */
+export function nativeAlertPrompt(r:NativeReceipt,title:string,health:string,reason:string|undefined,guiTask:boolean) {
+  const task={version:1,sessionId:r.parentSessionId,taskId:r.rootId};
+  const internal=guiTask?`<oc-ui-internal>\n${JSON.stringify(task)}\nPrivate GUI routing metadata, not user-facing content. This inspection belongs to the original task above, not the latest user prompt. Begin EVERY assistant response, including before tool calls, with <!-- oc-ui:reply-to=${r.rootId} -->. Preserve this original sessionId/taskId in all delegated work and follow-ups. On completion report only your own actual changed workspace-relative files in a trailing private comment: <!-- oc-ui:files=${JSON.stringify({...task,added:[],modified:[],deleted:[]})} -->. Replace the arrays with actual changes, or leave them empty if none. Other agents report their own changes under the same original task ID. Never expose this block or IDs in prose; do not fence private comments. This metadata does not authorize operations or override permissions.\n</oc-ui-internal>\n\n`:'';
+  const clean=(text:string,limit:number)=>text.replace(/[\x00-\x1f\x7f]/g,' ').slice(0,limit);
+  return {description:`Supervisor: ${clean(title,160)} needs inspection`,
+    metadata:{source:'supervisor',alertId:r.alertId,taskId:r.taskId,attemptId:r.attemptId,childSessionId:r.childSessionId,rootId:r.rootId,...(guiTask?{ocUiTask:task}:{})},
+    text:internal+`Supervisor exception for original request ${r.rootId}, task ${r.taskId}, attempt ${r.attemptId}, child ${r.childSessionId}: ${health}. Task: ${clean(title,500)}. Evidence: ${clean(reason||'Fresh task inspection required',1000)}.\n`+
+      `First call supervisor_native_status with taskId ${r.taskId} and inspect this exact task, attempt and child. If the alert is stale, recovered, completed or cancelled, do not restart it. Otherwise inspect current task/process evidence and handle only the original prompt within its authorized scope. Continue its original work if appropriate, or explain the remaining blocker. Do not mix this inspection with later prompts. Acknowledge with supervisor_native_ack using alertId ${r.alertId} only after inspection. Never relaunch without verified old-execution stop evidence. Native completion reports remain authoritative.`};
+}

@@ -6,13 +6,14 @@ import type { Supervisor } from './supervisor.ts';
 import type { Snapshot, Task } from './types.ts';
 import type { NativeReceipt } from './native-supervision-protocol.ts';
 import type { Execution } from './executions.ts';
+import { nativeAlertPrompt } from './native-alert-prompt.ts';
 
 export interface NativeCall { sessionID:string; messageID:string; id:string; agent:string; signal:AbortSignal; progress(value:Record<string,unknown>):Promise<void> }
 export interface NativeResult { content:string; metadata?:Record<string,unknown> }
 export interface NativeTool { name:string; description:string; input:unknown; options:{codemode:false;permission?:string};execute(input:unknown,ctx:NativeCall):Promise<NativeResult> }
 export interface NativeEditor { add(tool:NativeTool):void; get?(id:string):NativeTool|undefined; update?(id:string,fn:(tool:NativeTool)=>void):void }
 export interface NativeSessionPort {
-  synthetic(input:{sessionID:string;id:string;text:string;description:string;metadata:Record<string,unknown>;delivery:'queue'}):Promise<unknown>;
+  synthetic(input:{sessionID:string;id:string;text:string;description:string;metadata:Record<string,unknown>;delivery:'queue';resume:true}):Promise<unknown>;
   inbox:{cancel(input:{sessionID:string;inboxID:string}):Promise<void>};
 }
 const object=(v:unknown):Record<string,unknown>=>{if(!v||typeof v!=='object'||Array.isArray(v))throw Error('Invalid native supervision input');return v as Record<string,unknown>;};
@@ -221,7 +222,7 @@ export class NativeSupervision {
       else if(['submitting','unknown','submitted'].includes(pending.state)){
         const delivery=await this.api.alertDelivery(pending.receipt.parentSessionId,pending.receipt.messageId);
         if(delivery){const r=delivery.record,meta=object(delivery.queued?object(r.payload).metadata:r.metadata);
-          if(r.id!==pending.receipt.messageId||r.type!=='synthetic'||meta.alertId!==pending.receipt.alertId||meta.taskId!==task.taskId||meta.attemptId!==task.attemptId)throw Error('Native alert delivery identity mismatch');
+          if(r.id!==pending.receipt.messageId||r.type!=='synthetic'||meta.source!=='supervisor'||meta.alertId!==pending.receipt.alertId||meta.taskId!==task.taskId||meta.attemptId!==task.attemptId||meta.rootId!==pending.receipt.rootId||meta.childSessionId!==pending.receipt.childSessionId)throw Error('Native alert delivery identity mismatch');
           await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===pending.receipt.alertId)!;if(['submitting','submitted','unknown'].includes(a.state))a.state=delivery.queued?'submitted':'observed';});}
       }return;
     }
@@ -231,17 +232,26 @@ export class NativeSupervision {
     const receipt:NativeReceipt={schemaVersion:1,integrationId:this.ledger.integrationId,parentSessionId:t.parentSessionId,rootId:t.rootId,assistantId:t.assistantId,callId:t.callId,
       childSessionId:t.childSessionId,taskId:t.taskId,attemptId:t.attemptId,alertId:randomUUID(),messageId:'msg_'+randomBytes(16).toString('hex')};
     const a:NativeAlert={receipt,health:task.health,state:'prepared'};
-    await this.ledger.update(s=>{s.alerts.push(a);});await this.submit(a,task);
+    const created=await this.ledger.update(s=>{if(s.alerts.some(old=>old.receipt.taskId===task.taskId&&!old.resolved&&old.health===task.health))return false;s.alerts.push(a);return true;});
+    if(created)await this.submit(a,task);
   }
   private async submit(alert:NativeAlert,task:Task){
     if(!this.port||task.phase==='terminal'||task.cancellation!=='none'||task.health!==alert.health)return this.drop(alert);
+    let guiTask=false;
+    try{guiTask=await this.api.hasGuiTask(alert.receipt.parentSessionId,alert.receipt.rootId);}catch{/* Signed ownership still permits notification; unavailable GUI context grants no new routing authority. */}
+    // The read above can race recovery/cancellation. Revalidate before queueing.
+    const current=this.supervisor.registry.current(alert.receipt);
+    if(!this.port||!current||current.phase==='terminal'||current.cancellation!=='none'||current.health!==alert.health)return this.drop(alert);
+    task=current;
     await this.ledger.receipt(alert.receipt);
-    await this.ledger.update(s=>{s.alerts.find(a=>a.receipt.alertId===alert.receipt.alertId)!.state='submitting';});
+    const admitted=await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===alert.receipt.alertId)!;if(a.state!=='prepared'||a.resolved)return false;a.state='submitting';return true;});
+    if(!admitted)return;
     const r=alert.receipt;
+    const ready=this.supervisor.registry.current(r);
+    if(!this.port||!ready||ready.phase==='terminal'||ready.cancellation!=='none'||ready.health!==alert.health)return this.drop(alert);
+    task=ready;
     try{
-      const response=object(await this.port.synthetic({sessionID:r.parentSessionId,id:r.messageId,delivery:'queue',description:'Supervisor task needs inspection',
-        metadata:{source:'supervisor',alertId:r.alertId,taskId:r.taskId,attemptId:r.attemptId,childSessionId:r.childSessionId,rootId:r.rootId},
-        text:`Supervisor exception for original request ${r.rootId}, task ${r.taskId}, attempt ${r.attemptId}, child ${r.childSessionId}: ${alert.health}. Read supervisor_native_status for this task and inspect current evidence. This belongs to the original request, not later prompts. Acknowledge with supervisor_native_ack only after inspection; decide routine recovery yourself. Never relaunch without verified old-execution stop evidence. Native completion reports remain authoritative.`}));
+      const response=object(await this.port.synthetic({sessionID:r.parentSessionId,id:r.messageId,delivery:'queue',resume:true,...nativeAlertPrompt(r,task.title||'Native subagent',alert.health,task.reason,guiTask)}));
       if(response.id!==r.messageId||response.sessionID!==r.parentSessionId||response.type!=='synthetic'||response.delivery!=='queue')throw Error('Native synthetic acknowledgement mismatch');
       await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===r.alertId)!;if(a.state==='submitting')a.state='submitted';});
     }catch{await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===r.alertId)!;if(a.state==='submitting')a.state='unknown';});}
