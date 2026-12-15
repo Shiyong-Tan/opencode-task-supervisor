@@ -12,7 +12,7 @@ test('process display ticks are not progress in either protocol; tool results an
         { ses_child: { type: 'running' } }, [], []) : snapshotFrom('ses_child', [{ info: { id: 'msg_A', sessionID: 'ses_child', role: 'assistant',
           time: { created: 1 } }, parts: [part] }], { ses_child: { type: 'busy' } }, []);
     };
-    const before = read('Elapsed 1m 1s'), tick = read('Elapsed 1m 2s');
+    const before = read('Elapsed 1m 1s','running',{processObservedAt:1000}), tick = read('Elapsed 1m 2s','running',{processObservedAt:2000});
     assert.deepEqual(tick.activity, before.activity);
     assert.deepEqual(tick.assistantActivity, before.assistantActivity);
     assert.notDeepEqual(read('Elapsed 1m 2s', 'completed').assistantActivity, before.assistantActivity);

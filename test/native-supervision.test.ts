@@ -33,6 +33,21 @@ async function fixture(){
 }
 const input={agent:'coder',description:'Implement parser',prompt:'Authorized fixture'};
 
+test('native asynchronous dispatch forwards process guidance without mutating the caller input or duplicating dispatch',async()=>{
+  const f=await fixture();try{
+    let calls=0;
+    const execute=f.native.wrap(async(value,ctx)=>{
+      calls++;assert.equal((value as typeof input).prompt,input.prompt+'\nUse supervisor_run.');
+      await ctx.progress({sessionID:'ses_child',status:'running'});
+      return {content:'Native result',metadata:{sessionID:'ses_child'}};
+    },'\nUse supervisor_run.');
+    assert.equal(f.native.wrap(execute,'duplicate'),execute);
+    await execute(input,f.ctx);
+    assert.equal(input.prompt,'Authorized fixture');assert.equal(calls,1);
+    assert.equal(f.supervisor.registry.all()[0]!.native!.rootId,'msg_A');
+  }finally{await f.close();}
+});
+
 test('a completion after sequential child reuse retains its original root through a newer user prompt and reload',async()=>{
   const f=await fixture();try{
     const a=await f.native.prepare(input,f.ctx);await f.native.bind(a,'ses_child',f.ctx.signal);await f.native.finish(a.taskId,true);

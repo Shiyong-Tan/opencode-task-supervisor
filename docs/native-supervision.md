@@ -117,3 +117,27 @@ Final checks: 199 plugin tests; 278 GUI suites / 2,196 tests; extension compilat
 Webview bundle/size checks and deterministic build; Windows closeout/churn and
 API-fault recovery; isolated 2.3.0 native dispatch/queue/cancel and 2.2.1 legacy
 selection. No paid model conversation or Linux/macOS live run was claimed.
+
+
+## Asynchronous process-display compatibility
+
+Native subagent dispatch forwards the same managed-process guidance as legacy
+Supervisor dispatch, including same-child follow-ups. It preserves the caller's
+input, original native executor and immutable invocation identities; it does not
+add a second dispatch, completion notification or healthy model heartbeat.
+Only commands launched with supervisor_run have attributable CPU/process counters.
+Ordinary shell commands are not attached or relaunched to obtain metrics.
+
+Process waits publish bounded display text and a wall-clock processObservedAt
+sample stamp. The V2 adapter flattens legacy metadata into native progress metadata;
+the GUI retains it through both background and Goal activity projections. Display
+clocks and sample stamps are removed from task-progress fingerprints. A process
+review deadline keeps its alert while retaining fresh CPU counters; review-needed
+is not equivalent to missing observations. Stale/unknown coverage stays uncertain.
+
+The compatibility review covers parent early-final, concurrent A/B/C roots,
+running-child follow-ups, sequential child attempts, nested jobs, cancellation,
+permission failure, reload with lost process handles, and deduplicated queued
+exceptions. Native lifecycle and managed process-stop evidence remain separate.
+The GUI also separates display-receipt versions from liveness fingerprints, so
+refreshing CPU labels cannot indefinitely postpone an unresponsive prompt review.

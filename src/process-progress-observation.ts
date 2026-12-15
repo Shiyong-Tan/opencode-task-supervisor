@@ -7,6 +7,7 @@ export function withoutProcessWaitPresentation(part: Record<string, unknown>): R
   if (state.metadata && typeof state.metadata === 'object' && !Array.isArray(state.metadata)) {
     const metadata = { ...state.metadata as Record<string, unknown> };
     delete metadata.title;
+    delete metadata.processObservedAt;
     if (Object.keys(metadata).length) state.metadata = metadata;
     else delete state.metadata;
   }

@@ -127,7 +127,7 @@ export default {
           throw Error('Native supervision capabilities unavailable; no managed command was launched');
         tracked!.before({ tool: name, sessionID: ctx.sessionID, callID: ctx.id }, { args });
         const legacyContext: ToolContext = { sessionID: ctx.sessionID, messageID: ctx.messageID, agent: ctx.agent, directory, worktree: directory, abort: ctx.signal,
-          metadata: value => { void ctx.progress(value).catch(() => undefined); },
+          metadata: value => { void ctx.progress({ ...value.metadata, ...(value.title === undefined ? {} : { title: value.title }) }).catch(() => undefined); },
           ask: value => api.ask(ctx, value.permission, value.patterns, value.metadata) };
         const result = await legacy.execute(args, legacyContext);
         if(nativeMode)await native.executionEvidence(tracked!.executions.all());
@@ -139,7 +139,7 @@ export default {
       if(nativeMode){
         const original=editor.get?.('subagent');
         if(!original||!editor.update)throw Error('Native subagent transform capability unavailable');
-        editor.update('subagent',tool=>{tool.execute=native.wrap(original.execute);
+        editor.update('subagent',tool=>{tool.execute=native.wrap(original.execute,tracked?processGuidance:untrackedProcessGuidance);
           tool.description+='\nSupervisor automatically tracks this native invocation; no supervisor_register or separate Supervisor dispatch is needed. Keep the native child session ID for followups. Healthy monitoring is internal; use supervisor_native_status only to inspect specific evidence or a queued exception. Native completion notifications own result delivery.';});
       }
       for (const definition of definitions)if(!nativeMode||!['supervisor_register','supervisor_dispatch'].includes(definition.name))editor.add(definition);

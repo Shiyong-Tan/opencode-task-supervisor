@@ -97,6 +97,16 @@ test('registered processes block premature completion; CPU activity projects met
   await x.clock.advance(5000); assert.equal(x.runtime.executions.status(e.executionId, 'ses_parent').finishedAt, duration);
 });
 
+test('a process review deadline does not discard fresh CPU counters or masquerade as useful progress', async()=>{
+  const x=await setup();await x.start('review','ses_child',undefined,{checkAfterMs:1000,estimateReason:'Bounded fixture review'});
+  await x.clock.advance(1000);x.set({cpu100ns:'10000000'});await x.runtime.tick();
+  const view=new ViewProjection(x.supervisor.registry,x.clock,{pluginVersion:'0.1.0',openCodeVersion:'2.3.0',isolationId:'test'},()=>x.runtime.executions.all()).snapshot('ses_parent');
+  assert.equal(view.executions[0]!.health,'suspect');assert.equal(view.executions[0]!.cpuPercent,100);
+  const progress:Record<string,unknown>[]=[];
+  const wait=x.runtime.tools.supervisor_process_wait.execute({executionId:view.executions[0]!.executionId,mode:'checkpoint',waitMs:1000},{...x.ctx(),metadata:value=>progress.push(value)});
+  await wait;assert.equal(typeof (progress[0]!.metadata as Record<string,unknown>).processObservedAt,'number');assert.match(String(progress[0]!.title),/CPU 100.0%/);
+});
+
 test('wait checkpoint returns same execution; cancellation of wait does not stop execution', async () => {
   const x = await setup(), e = await x.start('run');
   const wait = x.runtime.tools.supervisor_process_wait.execute({ executionId: e.executionId, mode: 'checkpoint', waitMs: 1000 }, x.ctx());

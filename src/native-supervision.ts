@@ -114,7 +114,7 @@ export class NativeSupervision {
     this.dirty.add(updated.joinedTo??updated.taskId);
   }
   async finish(taskId:string,accepted:boolean){await this.ledger.update(s=>{const t=s.invocations.find(t=>t.taskId===taskId);if(t)t.submission=accepted?'accepted':'unknown';});this.dirty.add(taskId);}
-  wrap(original:NativeTool['execute']):NativeTool['execute']{
+  wrap(original:NativeTool['execute'],processInstructions=''):NativeTool['execute']{
     if(this.wrapped.has(original))return original;
     const wrapped:NativeTool['execute']=(input,ctx)=>{
       const key=[ctx.sessionID,ctx.messageID,ctx.id].join(':');const prior=this.calls.get(key);if(prior)return prior;
@@ -122,7 +122,9 @@ export class NativeSupervision {
       const invocation=await this.prepare(input,ctx);
       if(invocation.submission!=='prepared')throw Error('Native invocation already attempted; inspect its original task, never redispatch');
       await this.ledger.update(s=>{const current=s.invocations.find(t=>t.taskId===invocation.taskId)!;if(current.submission!=='prepared')throw Error('Native invocation already attempted');current.submission='submitting';});
-      try{const result=await original(input,{...ctx,progress:async metadata=>{
+      const forwarded=processInstructions&&typeof object(input).prompt==='string'
+        ? {...object(input),prompt:String(object(input).prompt)+processInstructions}:input;
+      try{const result=await original(forwarded,{...ctx,progress:async metadata=>{
         if(typeof metadata.sessionID==='string')await this.bind(invocation,metadata.sessionID,ctx.signal);
         await ctx.progress(metadata);
       }});

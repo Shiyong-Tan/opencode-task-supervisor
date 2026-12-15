@@ -120,12 +120,12 @@ export async function processTools(supervisor: Supervisor, directory: string,
           const deadline = waitMode(args.mode) === 'checkpoint' ? supervisor.clock.now() + waitMs : Infinity;
           ctx.abort.throwIfAborted();
           let value = executions.status(args.executionId, ctx.sessionID);
-          ctx.metadata({ title: processProgress(value, supervisor.clock.now()) });
+          ctx.metadata({ title: processProgress(value, supervisor.clock.now()), metadata: { processObservedAt: Date.now() } });
           while (pending(value) && value.health === 'running' && supervisor.clock.now() < deadline) {
             await supervisor.clock.sleep(Math.min(1000, deadline - supervisor.clock.now()), ctx.abort);
             value = await bounded(supervisor.clock, 6000, () => executions.observe(args.executionId, ctx.sessionID), ctx.abort);
             ctx.abort.throwIfAborted();
-            ctx.metadata({ title: processProgress(value, supervisor.clock.now()) });
+            ctx.metadata({ title: processProgress(value, supervisor.clock.now()), metadata: { processObservedAt: Date.now() } });
           }
           return JSON.stringify(value);
         },

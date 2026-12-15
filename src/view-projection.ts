@@ -43,7 +43,7 @@ export class ViewProjection {
         displayName: e.displayName ?? null, rootPid: e.sample?.rootPid ?? null,
         activeProcesses: e.sample?.activeProcesses ?? null,
         durationMs: e.startedAt === undefined ? null : Math.max(0, (e.finishedAt ?? now) - e.startedAt),
-        cpuPercent: e.health === 'running' ? e.cpuPercent ?? null : null,
+        cpuPercent: e.health === 'running' || e.health === 'suspect' ? e.cpuPercent ?? null : null,
         workingSetBytes: e.sample?.workingSetBytes ?? null, exitCode: e.sample?.exitCode ?? null,
         rootExited: e.sample?.rootExited ?? null,
         ownedProcessesStopped: e.sample && !e.sample.coverageUnknown && !e.cancelOutcomeUnknown ? e.sample.ownedProcessesStopped : null,
