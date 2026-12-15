@@ -2,12 +2,92 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using Microsoft.Win32.SafeHandles;
+
+// Optional WDDM telemetry. Counter initialization can block, so the job sampler
+// never waits for it. Only keep counters for previously verified job members.
+static class JobGpu {
+  sealed class Frame {
+    public long at;
+    public Dictionary<uint,long> owners;
+    public Dictionary<string,CounterSample> counters=new Dictionary<string,CounterSample>();
+    public double? percent;
+  }
+  static readonly Stopwatch clock=Stopwatch.StartNew();
+  static readonly object gate=new object();
+  static Frame latest;
+  static bool reading;
+  static long next;
+
+  static bool SameMembers(Frame frame,Dictionary<uint,long> owners){
+    if(frame==null||frame.owners.Count!=owners.Count)return false;
+    foreach(var member in owners){
+      long created;
+      if(!frame.owners.TryGetValue(member.Key,out created)||created!=member.Value)return false;
+    }
+    return true;
+  }
+
+  static Frame Read(Dictionary<uint,long> owners,Frame prior){
+    var counters=new PerformanceCounterCategory("GPU Engine").ReadCategory()["Utilization Percentage"];
+    var frame=new Frame{at=clock.ElapsedMilliseconds,owners=owners};
+    var totals=new Dictionary<string,double>();
+    bool comparable=SameMembers(prior,owners)&&frame.at-prior.at<=3000;
+    foreach(string key in counters.Keys){
+      // pid_<id>_luid_<adapter>_phys_<device>_eng_<index>_engtype_<type>
+      uint pid;
+      int split=key.IndexOf("_luid_",StringComparison.Ordinal);
+      if(split<=4||!key.StartsWith("pid_",StringComparison.Ordinal)||
+         !uint.TryParse(key.Substring(4,split-4),out pid)||!owners.ContainsKey(pid))continue;
+      var sample=counters[key].Sample;
+      frame.counters[key]=sample;
+      CounterSample before;
+      if(!comparable||!prior.counters.TryGetValue(key,out before)||sample.RawValue<=before.RawValue)continue;
+      double usage=CounterSample.Calculate(before,sample);
+      if(!(usage>0)||double.IsInfinity(usage))continue;
+      string engine=key.Substring(split);
+      double sum;
+      totals.TryGetValue(engine,out sum);
+      totals[engine]=sum+usage;
+    }
+    // Add members sharing one engine. Parallel engines may overlap in time.
+    double busiest=0;
+    foreach(double total in totals.Values)busiest=Math.Max(busiest,total);
+    if(busiest>=0.05)frame.percent=Math.Round(Math.Min(100,busiest),1,MidpointRounding.AwayFromZero);
+    return frame;
+  }
+
+  public static double? Poll(Dictionary<uint,long> owners){
+    if(owners.Count==0)return null;
+    lock(gate){
+      long now=clock.ElapsedMilliseconds;
+      var prior=latest;
+      if(!reading&&now>=next){
+        reading=true;
+        next=now+900;
+        try {
+          reading=ThreadPool.QueueUserWorkItem(_=>{
+            Frame result=null;
+            try { result=Read(owners,prior); }
+            catch(Exception) { /* No GPU provider or inaccessible counters. */ }
+            lock(gate){
+              latest=result;
+              if(result==null)next=clock.ElapsedMilliseconds+30000;
+              reading=false;
+            }
+          });
+        }catch(Exception){reading=false;next=now+30000;}
+      }
+      return SameMembers(prior,owners)&&now-prior.at<=2500?prior.percent:null;
+    }
+  }
+}
 
 class JobHost {
   [StructLayout(LayoutKind.Sequential)] struct Memory { public uint Size, Faults; public UIntPtr PeakWorkingSet, WorkingSet, PeakPaged, Paged, PeakNonpaged, Nonpaged, Pagefile, PeakPagefile; }
@@ -125,6 +205,7 @@ class JobHost {
       }
       CheckApi(QueryInformationJobObject(job,8,data,(uint)Marshal.SizeOf(typeof(Accounting)),out returned),"QueryInformationJobObject(accounting-before)");var accounting=(Accounting)Marshal.PtrToStructure(data,typeof(Accounting));uint activeBefore=accounting.Active;
       CheckApi(QueryInformationJobObject(job,3,data,65536,out returned),"QueryInformationJobObject(member-list)");uint assigned=(uint)Marshal.ReadInt32(data,0),count=(uint)Marshal.ReadInt32(data,4);var members=new List<object>();ulong workingSet=0;
+      var liveMembers=new Dictionary<uint,long>();
       bool enumerationComplete=assigned==count;
       if(!enumerationComplete){unknown=true;blocked.Add("member-list-incomplete");}
       if(count>(65536-8)/IntPtr.Size)throw new InvalidOperationException("Member list overflow");
@@ -137,6 +218,7 @@ class JobHost {
           if(!GetProcessTimes(h,out created,out exit,out kernel,out user)){unknown=true;diagnostic("GetProcessTimes",pid,null,Marshal.GetLastWin32Error());continue;}
           uint state=WaitForSingleObject(h,0);if(state!=0&&state!=258){unknown=true;diagnostic("WaitForSingleObject(member)",pid,created,Marshal.GetLastWin32Error());continue;}
           var memory=new Memory();memory.Size=(uint)Marshal.SizeOf(typeof(Memory));if(state==258){if(GetProcessMemoryInfo(h,ref memory,memory.Size))workingSet+=memory.WorkingSet.ToUInt64();else{memoryKnown=false;diagnostic("GetProcessMemoryInfo",pid,created,Marshal.GetLastWin32Error());}}
+          if(state==258)liveMembers[pid]=created;
           members.Add(new{pid,creationFileTime=created.ToString(),alive=state==258,cpu100ns=(kernel+user).ToString()});
           if(state==258&&pid!=rootPid&&!memberHandles.ContainsKey(pid)){if(memberHandles.Count>=256){trackingLimit=true;unknown=true;}else{memberHandles.Add(pid,h);h=IntPtr.Zero;}}
         }
@@ -157,7 +239,7 @@ class JobHost {
       if(unknown||errorCount>0)lastObservationIssue=new{observedAt=DateTime.UtcNow.ToString("o"),rootPid,rootCreationFileTime=rootCreated.ToString(),assigned,count,activeBefore,activeAfter=accounting.Active,trackingLimit,errorCount,errors,blocked};
       bool stopped=accounting.Active==0&&rootExited&&knownMembersStopped&&!unknown&&stdout.Completed&&stderr.Completed;
       treeStopped=stopped;
-      return new{lastObservationIssue,observation=new{enumerationComplete,assigned,count,activeBefore,activeAfter=accounting.Active,trackedHandles=memberHandles.Count,retired,trackingLimit,errorCount,errors,blocked},workingSetBytes=memoryKnown&&!unknown?workingSet.ToString():null,executionId=execution,sequence=++sequence,observedAt=DateTime.UtcNow.ToString("o"),rootPid,rootCreationFileTime=rootCreated.ToString(),rootExited,exitCode=rootExited?(long?)exitCode:null,activeProcesses=accounting.Active,members,cpu100ns=(accounting.User+accounting.Kernel).ToString(),readBytes=accounting.Io.ReadBytes.ToString(),writeBytes=accounting.Io.WriteBytes.ToString(),requestAccepted=cancelled,ownedProcessesStopped=stopped,coverageUnknown=unknown,cancelOutcomeUnknown=cancelled&&(unknown||!stopped),stdout=stdout.View(),stderr=stderr.View(),scope="local-job-members-only; no remote or brokered effects"};
+      return new{gpuPercent=unknown||stopped||sequence==0?null:JobGpu.Poll(liveMembers),lastObservationIssue,observation=new{enumerationComplete,assigned,count,activeBefore,activeAfter=accounting.Active,trackedHandles=memberHandles.Count,retired,trackingLimit,errorCount,errors,blocked},workingSetBytes=memoryKnown&&!unknown?workingSet.ToString():null,executionId=execution,sequence=++sequence,observedAt=DateTime.UtcNow.ToString("o"),rootPid,rootCreationFileTime=rootCreated.ToString(),rootExited,exitCode=rootExited?(long?)exitCode:null,activeProcesses=accounting.Active,members,cpu100ns=(accounting.User+accounting.Kernel).ToString(),readBytes=accounting.Io.ReadBytes.ToString(),writeBytes=accounting.Io.WriteBytes.ToString(),requestAccepted=cancelled,ownedProcessesStopped=stopped,coverageUnknown=unknown,cancelOutcomeUnknown=cancelled&&(unknown||!stopped),stdout=stdout.View(),stderr=stderr.View(),scope="local-job-members-only; no remote or brokered effects"};
     }finally{Marshal.FreeHGlobal(data);}
   }
   public static int Main(string[] args){

@@ -11,6 +11,7 @@ export interface JobSample {
   executionId: string; sequence: number; observedAt: string;
   rootPid: number; rootCreationFileTime: string; rootExited: boolean; exitCode: number | null;
   activeProcesses: number; members: { pid: number; creationFileTime: string; alive: boolean; cpu100ns: string }[];
+  gpuPercent?: number | null;
   workingSetBytes?: string | null; cpu100ns: string; readBytes: string; writeBytes: string;
   requestAccepted: boolean; ownedProcessesStopped: boolean; coverageUnknown: boolean; cancelOutcomeUnknown: boolean;
   stdout: { text: string; totalBytes: number; retainedBytes: number; truncated: boolean };

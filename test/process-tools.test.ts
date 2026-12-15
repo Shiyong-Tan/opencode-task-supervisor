@@ -119,6 +119,34 @@ test('wait checkpoint returns same execution; cancellation of wait does not stop
   assert.match(processGuidance, /Never finalize/); assert.match(processGuidance, /ordinary shell processes are not tracked/);
 });
 
+test('GPU use is optional, scoped to fresh live jobs and never advances the stall clock', async () => {
+  const x = await setup(), e = await x.start('gpu');
+  const view = new ViewProjection(x.supervisor.registry, x.clock, { pluginVersion: '0.1.22', openCodeVersion: '2.3.0', isolationId: 'test' },
+    () => x.runtime.executions.all());
+  const gpu = () => view.snapshot('ses_parent').executions[0]!.gpuPercent;
+  const status = () => x.runtime.executions.status(e.executionId, 'ses_child');
+  const title = () => processProgress(status(), x.clock.now());
+  const initial = status().lastActivityAt;
+  assert.equal(gpu(), null);
+  await x.clock.advance(1000);
+  x.set({ gpuPercent: 41.2 });
+  await x.runtime.tick();
+  assert.equal(gpu(), 41.2);
+  assert.match(title(), /GPU 41.2%/);
+  assert.equal(status().lastActivityAt, initial);
+  assert.equal(view.snapshot('ses_other').executions.length, 0);
+  await x.clock.advance(2501);
+  assert.equal(gpu(), null);
+  assert.doesNotMatch(title(), /GPU/);
+  for (const update of [{gpuPercent:0},{gpuPercent:101},{gpuPercent:NaN},{gpuPercent:42, coverageUnknown:true},
+    {gpuPercent:42, rootExited:true, activeProcesses:0, ownedProcessesStopped:true, exitCode:0}]) {
+    x.set(update);
+    await x.runtime.tick();
+    assert.equal(gpu(), null);
+    assert.doesNotMatch(title(), /GPU/);
+  }
+});
+
 test('wait progress reports cumulative execution time and fresh metrics without private output', async () => {
   const x = await setup(), e = await x.start('run');
   await x.clock.advance(61000);

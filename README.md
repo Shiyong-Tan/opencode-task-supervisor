@@ -30,6 +30,12 @@ Existing callers get a ten-minute checkpoint; the first deadline is the earlier
 of the estimate and the requested check (default ten minutes). Intervals are
 1 second to 24 hours. This is a review deadline, never a termination timeout.
 
+On Windows, the job host samples GPU engine utilization in the background
+when WDDM counters are available. It adds the job members' utilization on each
+engine and shows the busiest engine. A reading requires two samples with the
+same process IDs and creation times. Idle, stale and unavailable readings are
+omitted. GPU utilization is display-only and does not change stall detection.
+
 Healthy sampling stays internal. `supervisor_process_wait` returns `health:
 "suspect"` with `review.needed` at the deadline even if CPU/output remains active.
 Five minutes without useful CPU/write/output activity also requires review.
