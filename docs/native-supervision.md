@@ -162,3 +162,39 @@ without asking the main agent to merge child file lists. The GUI's existing
 association resolver returns marked inspection replies to the original prompt.
 Recovery, cancellation, task/attempt replacement and delivery-root mismatches
 are checked around the asynchronous context read and native queue handoff.
+
+
+## Recovery after acknowledged stalls
+
+Acknowledgement records receipt/inspection, not resolution. Current tool schemas
+require an action and an evidence-based reason: observe, cancel_requested, or
+blocked. Cancellation cannot be claimed until it was actually requested, and a
+persistent recovery follow-up cannot choose another passive observation. Historical
+acknowledgements remain readable and enter a new sixty-second grace period on upgrade.
+
+The signed ledger owns consumed/handled wall-clock timestamps and bounded recovery
+steps. After sixty seconds without recovery, a consumed alert can generate at most
+two queued, waking follow-ups with new notification IDs but the same original
+root/task/attempt/child. An unknown send or an input still queued never creates a
+retry. Repeated acknowledgement cannot postpone the existing deadline. Concurrent
+observations and reload cannot duplicate the same recovery step. After the cap,
+status remains needs_attention with the concrete blocker; it is never called resolved.
+
+Scoped status reads include bounded latest-tool lifecycle, native job and pending
+inbox facts. A still-queued follow-up is explicit evidence that another appended
+instruction is not recovery. Model instructions require diagnosis, an authorized
+cancellation decision, fresh stop verification, then a new native child session
+for unfinished work under the same original prompt. No cancellation, termination
+or redispatch is automatic. Existing process-stop/safeToRetry fences remain intact.
+Cancellation uncertainty within an active recovery episode stays monitored until
+stop is verified, instead of silently resolving the stall when cancel was requested.
+Actual progress/completion resolves the episode and retracts queued reminders.
+
+
+An explicit supervisor_cancel also retracts queued user inputs whose leading
+private GUI context (or native ocUiTask metadata) exactly matches this task's
+original parent/root. Child ancestry is verified first. Foreign, unmarked or
+quoted contexts are retained and returned as blockers. Cancellation then repeats
+the existing stop observation, so a cancelled child cannot be called safe-to-retry
+while its queued instructions or process state remain unverified. No queue is
+cleared merely because a timer fired or an alert was acknowledged.

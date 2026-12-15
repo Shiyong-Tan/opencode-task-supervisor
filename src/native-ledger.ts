@@ -21,6 +21,12 @@ export interface NativeAlert {
   handledBy?: string;
   inspectedBy?: string;
   resolved?: boolean;
+  observedAt?:number;
+  handledAt?:number;
+  recoveryOf?:string;
+  recoveryStep?:1|2;
+  recoveryAction?:'observe'|'cancel_requested'|'blocked';
+  recoveryReason?:string;
 }
 interface State { schemaVersion: 1; invocations: NativeInvocation[]; alerts: NativeAlert[] }
 const id = (v: unknown) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,180}$/.test(v);
@@ -48,9 +54,16 @@ function parse(value: unknown): State {
     if (!invocations.some(t => t.taskId === receipt.taskId && t.attemptId === receipt.attemptId && t.parentSessionId === receipt.parentSessionId && t.rootId === receipt.rootId && t.childSessionId === receipt.childSessionId && t.assistantId === receipt.assistantId && t.callId === receipt.callId) ||
       !['suspected_stall','unreachable','cancel_unknown'].includes(String(a.health)) ||
       !['prepared','submitting','submitted','unknown','observed','handled','dropped'].includes(String(a.state)) || (a.handledBy !== undefined && !id(a.handledBy)) || (a.inspectedBy !== undefined && !id(a.inspectedBy)) || (a.resolved!==undefined&&typeof a.resolved!=='boolean')) throw Error('Invalid native alert');
-    return { receipt,health:a.health,state:a.state,...(a.handledBy?{handledBy:a.handledBy}:{}),...(a.inspectedBy?{inspectedBy:a.inspectedBy}:{}),...(a.resolved===undefined?{}:{resolved:a.resolved}) } as NativeAlert;
+    if(['observedAt','handledAt'].some(k=>a[k]!==undefined&&(typeof a[k]!=='number'||!Number.isFinite(a[k])||(a[k] as number)<0))||
+      a.recoveryOf!==undefined&&(!id(a.recoveryOf)||![1,2].includes(a.recoveryStep as number))||a.recoveryStep!==undefined&&a.recoveryOf===undefined)throw Error('Invalid native recovery checkpoint');
+    if(a.recoveryAction!==undefined&&(!['observe','cancel_requested','blocked'].includes(String(a.recoveryAction))||typeof a.recoveryReason!=='string'||!a.recoveryReason.trim()||a.recoveryReason.length>1000)||a.recoveryReason!==undefined&&a.recoveryAction===undefined)throw Error('Invalid native recovery action');
+    return { receipt,health:a.health,state:a.state,...(a.handledBy?{handledBy:a.handledBy}:{}),...(a.inspectedBy?{inspectedBy:a.inspectedBy}:{}),...(a.resolved===undefined?{}:{resolved:a.resolved}),
+      ...(a.observedAt===undefined?{}:{observedAt:a.observedAt}),...(a.handledAt===undefined?{}:{handledAt:a.handledAt}),...(a.recoveryOf?{recoveryOf:a.recoveryOf,recoveryStep:a.recoveryStep}:{}),...(a.recoveryAction?{recoveryAction:a.recoveryAction,recoveryReason:a.recoveryReason}:{}) } as NativeAlert;
   });
   if (new Set(alerts.map(a=>a.receipt.alertId)).size!==alerts.length || new Set(alerts.map(a=>a.receipt.messageId)).size!==alerts.length) throw Error('Duplicate native alert');
+  for(const a of alerts)if(a.recoveryOf&&!alerts.some(origin=>origin.receipt.alertId===a.recoveryOf&&!origin.recoveryOf&&origin.receipt.taskId===a.receipt.taskId&&origin.receipt.attemptId===a.receipt.attemptId&&origin.receipt.rootId===a.receipt.rootId))throw Error('Foreign native recovery episode');
+  const recoveries=alerts.filter(a=>a.recoveryOf).map(a=>a.recoveryOf+':'+a.recoveryStep);
+  if(new Set(recoveries).size!==recoveries.length)throw Error('Duplicate native recovery checkpoint');
   return {schemaVersion:1,invocations,alerts};
 }
 

@@ -71,8 +71,8 @@ export default {
     if(nativeMode){
       add('supervisor_native_status','Read owned native subagent status, task IDs, original prompt ownership, health and results without sending a child prompt. Healthy monitoring is internal; do not poll this tool. Optional taskId selects one task.',
         schema({taskId:{type:'string',minLength:1}},[]),async(input,ctx)=>native.status(ctx.sessionID,typeof input.taskId==='string'?input.taskId:undefined,ctx.messageID));
-      add('supervisor_native_ack','Acknowledge an exception only after inspecting its current task/process evidence. Must run in the execution of that exact queued alert; unrelated prompts cannot acknowledge it.',
-        schema({alertId:{type:'string',minLength:1}},['alertId']),async(input,ctx)=>native.acknowledge(ctx.sessionID,String(input.alertId),ctx.messageID));
+      add('supervisor_native_ack','Confirm receipt only after inspecting the exact queued alert task. This does NOT resolve the stall or stop recovery monitoring. Choose and execute recovery, then verify progress or stop evidence; unrelated prompts cannot acknowledge this alert.',
+        schema({alertId:{type:'string',minLength:1},action:{type:'string',enum:['observe','cancel_requested','blocked']},reason:{type:'string',minLength:1,maxLength:1000}},['alertId','action','reason']),async(input,ctx)=>native.acknowledge(ctx.sessionID,String(input.alertId),ctx.messageID,{action:input.action as 'observe'|'cancel_requested'|'blocked',reason:input.reason as string}));
     }
     const todoItem = { type: 'object', additionalProperties: false, required: ['id', 'content', 'status', 'priority'], properties: {
       id: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,80}$' }, content: { type: 'string', minLength: 1, maxLength: 500 },

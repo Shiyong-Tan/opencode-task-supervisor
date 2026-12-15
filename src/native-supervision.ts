@@ -7,6 +7,7 @@ import type { Snapshot, Task } from './types.ts';
 import type { NativeReceipt } from './native-supervision-protocol.ts';
 import type { Execution } from './executions.ts';
 import { nativeAlertPrompt } from './native-alert-prompt.ts';
+import { inspectNativeRecovery, recoveryCheckpoint } from './native-recovery.ts';
 
 export interface NativeCall { sessionID:string; messageID:string; id:string; agent:string; signal:AbortSignal; progress(value:Record<string,unknown>):Promise<void> }
 export interface NativeResult { content:string; metadata?:Record<string,unknown> }
@@ -32,7 +33,7 @@ export class NativeSupervision {
   private readonly lastRead=new Map<string,number>();
   private capability?:Promise<void>;
   private readonly wrapped=new WeakSet<NativeTool['execute']>();
-  constructor(readonly ledger:NativeLedger,readonly api:NativeTaskApi,readonly supervisor:Supervisor){
+  constructor(readonly ledger:NativeLedger,readonly api:NativeTaskApi,readonly supervisor:Supervisor,private readonly recoveryNow:()=>number=Date.now){
     for(const t of ledger.snapshot().invocations)if(t.childSessionId&&!t.joinedTo){const task=supervisor.registry.adoptNative({...t,childSessionId:t.childSessionId});if(t.outcome)task.outcome=t.outcome;
       if(task.phase!=='terminal'){task.health='unreachable';task.reason='Restored native task awaits fresh lifecycle and process observations';}
       if(t.progressWall!==undefined)task.lastProgressAt=supervisor.clock.now()-Math.max(0,Date.now()-t.progressWall);
@@ -190,7 +191,7 @@ export class NativeSupervision {
     if(typeof id==='string')for(const t of this.ledger.snapshot().invocations)if(!t.joinedTo&&!t.settled&&t.childSessionId===id)this.dirty.add(t.taskId);
     if(e.type==='session.inbox.delivered'&&typeof data.inboxID==='string'&&this.ledger.snapshot().alerts.some(a=>a.receipt.parentSessionId===id&&a.receipt.messageId===data.inboxID))await this.ledger.update(s=>{
       const a=s.alerts.find(a=>a.receipt.parentSessionId===id&&a.receipt.messageId===data.inboxID);
-      if(a&&['submitting','submitted','unknown'].includes(a.state))a.state='observed';
+      if(a&&['submitting','submitted','unknown'].includes(a.state)){a.state='observed';a.observedAt??=this.recoveryNow();}
     });
   }
   async tick(){
@@ -207,7 +208,7 @@ export class NativeSupervision {
   }});}
   private async alert(task:Task){
     const prior=this.ledger.snapshot().alerts.filter(a=>a.receipt.taskId===task.taskId);
-    const needed=task.phase!=='terminal'&&alertHealth(task)&&task.cancellation==='none';
+    const needed=task.phase!=='terminal'&&alertHealth(task)&&(task.cancellation==='none'||prior.some(a=>!a.resolved));
     for(const a of prior.filter(a=>!a.resolved&&(!needed||a.health!==task.health))){
       if(!['handled','dropped'].includes(a.state)){
         if(a.state==='prepared')await this.drop(a);
@@ -216,15 +217,20 @@ export class NativeSupervision {
       await this.ledger.update(s=>{s.alerts.find(row=>row.receipt.alertId===a.receipt.alertId)!.resolved=true;});
     }
     if(!needed)return;
-    const pending=prior.find(a=>!a.resolved&&a.health===task.health&&!['handled','dropped'].includes(a.state));
+    const pending=prior.filter(a=>!a.resolved&&a.health===task.health&&a.state!=='dropped').at(-1);
     if(pending){
       if(pending.state==='prepared')await this.submit(pending,task);
       else if(['submitting','unknown','submitted'].includes(pending.state)){
         const delivery=await this.api.alertDelivery(pending.receipt.parentSessionId,pending.receipt.messageId);
         if(delivery){const r=delivery.record,meta=object(delivery.queued?object(r.payload).metadata:r.metadata);
           if(r.id!==pending.receipt.messageId||r.type!=='synthetic'||meta.source!=='supervisor'||meta.alertId!==pending.receipt.alertId||meta.taskId!==task.taskId||meta.attemptId!==task.attemptId||meta.rootId!==pending.receipt.rootId||meta.childSessionId!==pending.receipt.childSessionId)throw Error('Native alert delivery identity mismatch');
-          await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===pending.receipt.alertId)!;if(['submitting','submitted','unknown'].includes(a.state))a.state=delivery.queued?'submitted':'observed';});}
-      }return;
+          await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===pending.receipt.alertId)!;if(['submitting','submitted','unknown'].includes(a.state)){a.state=delivery.queued?'submitted':'observed';if(!delivery.queued)a.observedAt??=this.recoveryNow();}});}
+      }
+      const current=this.ledger.snapshot().alerts.find(a=>a.receipt.alertId===pending.receipt.alertId)!;
+      // Old persisted acknowledgements get a full grace period after upgrade.
+      if(['observed','handled'].includes(current.state)&&current.observedAt===undefined&&current.handledAt===undefined){await this.ledger.update(s=>{s.alerts.find(a=>a.receipt.alertId===current.receipt.alertId)!.observedAt=this.recoveryNow();});return;}
+      if(recoveryCheckpoint(current,this.recoveryNow()).due)await this.recover(task,current);
+      return;
     }
     // One alert per health episode. Handling does not cause a notification loop.
     if(prior.some(a=>!a.resolved&&a.health===task.health))return;
@@ -235,23 +241,35 @@ export class NativeSupervision {
     const created=await this.ledger.update(s=>{if(s.alerts.some(old=>old.receipt.taskId===task.taskId&&!old.resolved&&old.health===task.health))return false;s.alerts.push(a);return true;});
     if(created)await this.submit(a,task);
   }
+  private async recover(task:Task,previous:NativeAlert){
+    const initial=previous.recoveryOf??previous.receipt.alertId,step=(previous.recoveryStep??0)+1;
+    const receipt={...previous.receipt,alertId:randomUUID(),messageId:'msg_'+randomBytes(16).toString('hex')};
+    const next:NativeAlert={receipt,health:task.health,state:'prepared',recoveryOf:initial,recoveryStep:step as 1|2};
+    const created=await this.ledger.update(s=>{
+      const prior=s.alerts.find(a=>a.receipt.alertId===previous.receipt.alertId);
+      if(!prior||!recoveryCheckpoint(prior,this.recoveryNow()).due||s.alerts.some(a=>a.recoveryOf===initial&&(a.recoveryStep??0)>=step))return false;
+      s.alerts.push(next);return true;
+    });
+    if(created)await this.submit(next,task);
+  }
+  private canInspect(task:Task,alert:NativeAlert){return task.phase!=='terminal'&&task.health===alert.health&&(task.cancellation==='none'||task.health==='cancel_unknown');}
   private async submit(alert:NativeAlert,task:Task){
-    if(!this.port||task.phase==='terminal'||task.cancellation!=='none'||task.health!==alert.health)return this.drop(alert);
+    if(!this.port||!this.canInspect(task,alert))return this.drop(alert);
     let guiTask=false;
     try{guiTask=await this.api.hasGuiTask(alert.receipt.parentSessionId,alert.receipt.rootId);}catch{/* Signed ownership still permits notification; unavailable GUI context grants no new routing authority. */}
     // The read above can race recovery/cancellation. Revalidate before queueing.
     const current=this.supervisor.registry.current(alert.receipt);
-    if(!this.port||!current||current.phase==='terminal'||current.cancellation!=='none'||current.health!==alert.health)return this.drop(alert);
+    if(!this.port||!current||!this.canInspect(current,alert))return this.drop(alert);
     task=current;
     await this.ledger.receipt(alert.receipt);
     const admitted=await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===alert.receipt.alertId)!;if(a.state!=='prepared'||a.resolved)return false;a.state='submitting';return true;});
     if(!admitted)return;
     const r=alert.receipt;
     const ready=this.supervisor.registry.current(r);
-    if(!this.port||!ready||ready.phase==='terminal'||ready.cancellation!=='none'||ready.health!==alert.health)return this.drop(alert);
+    if(!this.port||!ready||!this.canInspect(ready,alert))return this.drop(alert);
     task=ready;
     try{
-      const response=object(await this.port.synthetic({sessionID:r.parentSessionId,id:r.messageId,delivery:'queue',resume:true,...nativeAlertPrompt(r,task.title||'Native subagent',alert.health,task.reason,guiTask)}));
+      const response=object(await this.port.synthetic({sessionID:r.parentSessionId,id:r.messageId,delivery:'queue',resume:true,...nativeAlertPrompt(r,task.title||'Native subagent',alert.health,task.reason,guiTask,alert.recoveryStep)}));
       if(response.id!==r.messageId||response.sessionID!==r.parentSessionId||response.type!=='synthetic'||response.delivery!=='queue')throw Error('Native synthetic acknowledgement mismatch');
       await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===r.alertId)!;if(a.state==='submitting')a.state='submitted';});
     }catch{await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===r.alertId)!;if(a.state==='submitting')a.state='unknown';});}
@@ -269,7 +287,12 @@ export class NativeSupervision {
     return Promise.all(rows.map(async original=>{const t=this.ledger.snapshot().invocations.find(t=>t.taskId===original.taskId)!;
       const result=t.childSessionId?this.supervisor.result(t.taskId,t.parentSessionId):undefined;
       const restored=!result?.result&&t.resultId&&t.outcome&&t.childSessionId?{messageId:t.resultId,outcome:t.outcome,text:await this.api.result(t.childSessionId,t.resultId)}:undefined;
-      return {...t,...result,...(restored?{result:restored}:{}),alerts:this.ledger.snapshot().alerts.filter(a=>a.receipt.taskId===t.taskId).map(a=>({alertId:a.receipt.alertId,state:a.state,health:a.health,resolved:a.resolved===true}))};
+      const alerts=this.ledger.snapshot().alerts.filter(a=>a.receipt.taskId===t.taskId),latest=alerts.at(-1);
+      const diagnostics=taskId&&t.childSessionId?await inspectNativeRecovery(this.api,t.parentSessionId,t.childSessionId,this.recoveryNow()).catch(()=>({available:false})):undefined;
+      return {...t,...result,...(restored?{result:restored}:{}),diagnostics,
+        recovery:latest?{...recoveryCheckpoint(latest,this.recoveryNow()),restartAllowed:result?.safeToRetry===true,
+          next:result?.safeToRetry?'Use native subagent WITHOUT sessionID for a fresh child; preserve the original prompt task ID and carry forward only unfinished work.':t.cancellation&&t.cancellation!=='none'?'Verify stop evidence on this same task. Do not create a replacement while stop remains uncertain.':'Inspect diagnostics; do not keep queueing instructions into an unresponsive child. Choose bounded observation or supervisor_cancel, then verify safeToRetry before a fresh native dispatch.'}:undefined,
+        alerts:alerts.map(a=>({alertId:a.receipt.alertId,state:a.state,health:a.health,resolved:a.resolved===true,recoveryStep:a.recoveryStep??0,action:a.recoveryAction,reason:a.recoveryReason}))};
     }));
   }
   async cancel(parent:string,taskId:string,signal?:AbortSignal){
@@ -279,19 +302,27 @@ export class NativeSupervision {
     // Cancellation is durable before the native interrupt can cross the boundary.
     await this.ledger.update(s=>{s.invocations.find(t=>t.taskId===taskId)!.cancellation='requested';});
     try{const result=await this.supervisor.cancel(taskId,parent,signal);
-      await this.ledger.update(s=>{s.invocations.find(t=>t.taskId===taskId)!.cancellation=task.cancellation;});return result;
+      await this.ledger.update(s=>{s.invocations.find(t=>t.taskId===taskId)!.cancellation=task.cancellation;});
+      const queuedInputs=task.childSessionId?await this.api.cancelTaskInputs(task.childSessionId,parent,task.native.rootId).catch(()=>({available:false})):undefined;
+      await this.supervisor.observe(taskId,parent);
+      return {...result,...this.supervisor.result(taskId,parent),requestAccepted:task.cancellation==='acknowledged',safeToRetry:task.stoppedAfterCancel===true,ownedProcessesStopped:task.stoppedAfterCancel?true:null,queuedInputs};
     }catch(error){if(task.cancellation==='none'){task.cancellation='unknown';task.health='cancel_unknown';}
       await this.ledger.update(s=>{s.invocations.find(t=>t.taskId===taskId)!.cancellation=task.cancellation;});throw error;}
   }
-  async acknowledge(parent:string,alertId:string,assistant:string){
+  async acknowledge(parent:string,alertId:string,assistant:string,plan?:{action:'observe'|'cancel_requested'|'blocked';reason:string}){
     const a=this.ledger.snapshot().alerts.find(a=>a.receipt.alertId===alertId&&a.receipt.parentSessionId===parent);if(!a)throw Error('Alert not owned');
     // Exact transcript ancestry, not merely the same parent session, proves handling.
     const root=await this.inputBefore(parent,assistant);
     if(root!==a.receipt.messageId)throw Error('Alert acknowledgement belongs to another input');
     if(!a.inspectedBy||await this.inputBefore(parent,a.inspectedBy)!==root)throw Error('Read current native task evidence before acknowledging this alert');
     const task=this.supervisor.registry.get(a.receipt.taskId,parent);
-    if(task.phase==='terminal'||task.health!==a.health||task.cancellation!=='none'){await this.drop(a);return {handled:false,stale:true};}
-    return this.ledger.update(s=>{const current=s.alerts.find(row=>row.receipt.alertId===alertId)!;if(current.state==='dropped')return {handled:false,stale:true};current.state='handled';current.handledBy=assistant;return {handled:true,stale:false};});
+    if(!this.canInspect(task,a)){await this.drop(a);return {handled:false,stale:true};}
+    if(plan){
+      if(!['observe','cancel_requested','blocked'].includes(plan.action)||typeof plan.reason!=='string'||!plan.reason.trim()||plan.reason.length>1000)throw Error('Concrete recovery action and reason required');
+      if(plan.action==='cancel_requested'&&task.cancellation==='none')throw Error('Call supervisor_cancel before claiming cancellation was requested');
+      if(plan.action==='observe'&&(a.recoveryStep??0)>0)throw Error('Persistent stall requires cancellation or a concrete blocker, not another queued instruction');
+    }
+    return this.ledger.update(s=>{const current=s.alerts.find(row=>row.receipt.alertId===alertId)!;if(current.state==='dropped'||current.resolved)return {handled:false,stale:true};if(current.state!=='handled'){current.state='handled';current.handledBy=assistant;current.handledAt=this.recoveryNow();if(plan){current.recoveryAction=plan.action;current.recoveryReason=plan.reason.trim();}}return {handled:true,stale:false,resolved:false,recovery:recoveryCheckpoint(current,this.recoveryNow())};});
   }
   private async inputBefore(parent:string,assistant:string){
     let cursor:string|undefined,found=false;

@@ -13,17 +13,20 @@ class NativeApi extends NativeTaskApi {
   rows=new Map<string,Record<string,unknown>[]>();
   jobRows:NativeJob[]=[];
   deliveries=new Map<string,{queued:boolean;record:Record<string,unknown>}>();
+  inputRows=new Map<string,{id:string;delivery:string;createdAt:number}[]>();
   constructor(){super({baseUrl:'http://127.0.0.1:42000',directory:process.cwd(),authorization:'',isCurrent:()=>true});}
   override async probe(){}
   override async session(id:string){return {id,parentID:id==='ses_parent'?undefined:'ses_parent',location:{directory:process.cwd()}};}
   override async messagePage(id:string,cursor?:string,_signal?:AbortSignal,limit=6){const data=[...(this.rows.get(id)??[])].reverse(),offset=Number(cursor??0),rows=data.slice(offset,offset+limit);return {data:rows,...(offset+rows.length<data.length?{next:String(offset+rows.length)}:{})};}
   override async jobs(id:string){return this.jobRows.filter(j=>j.sessionID===id||j.childSessionID===id);}
+  override async pendingInputs(id:string){return this.inputRows.get(id)??[];}
+  override async cancelTaskInputs(id:string){return {cancelledIds:[],retainedIds:(this.inputRows.get(id)??[]).map(row=>row.id)};}
   override async hasGuiTask(parent:string,root:string){const row=this.rows.get(parent)?.find(r=>r.id===root);const task=(row?.metadata as {ocUiTask?:{version:number;sessionId:string;taskId:string}}|undefined)?.ocUiTask;return row?.type==='user'&&task?.version===1&&task.sessionId===parent&&task.taskId===root;}
   override async alertDelivery(_parent:string,id:string){return this.deliveries.get(id);}
 }
-async function fixture(){
+async function fixture(recoveryNow?:()=>number){
   const directory=await realpath(await mkdtemp(join(tmpdir(),'native-supervision-'))),ledger=await NativeLedger.load(directory,integration,key),nativeApi=new NativeApi(),legacyApi=new FakeApi(),clock=new FakeClock(),supervisor=new Supervisor(legacyApi,clock);
-  const native=new NativeSupervision(ledger,nativeApi,supervisor),sent:Record<string,unknown>[]=[],cancelled:string[]=[];
+  const native=new NativeSupervision(ledger,nativeApi,supervisor,recoveryNow),sent:Record<string,unknown>[]=[],cancelled:string[]=[];
   const observe=legacyApi.observe.bind(legacyApi);legacyApi.observe=async id=>structuredClone(await observe(id));
   const port:NativeSessionPort={synthetic:async input=>{sent.push(input);const result={id:input.id,sessionID:input.sessionID,type:'synthetic',delivery:input.delivery,payload:{metadata:input.metadata}};nativeApi.deliveries.set(input.id,{queued:true,record:result});return result;},inbox:{cancel:async input=>{cancelled.push(input.inboxID);nativeApi.deliveries.delete(input.inboxID);}}};
   await native.enable(port);
@@ -235,4 +238,115 @@ test('native Goal start/resume invocations retain the immutable Goal root rather
       {id:'msg_B',type:'user'},{id:'msg_resume',type:'synthetic',metadata:{source:'goal',goalID:'goal_A'}},{id:f.ctx.messageID,type:'assistant'}]);
     const task=await f.native.prepare(input,f.ctx);assert.equal(task.rootId,'msg_goalRoot');
   }finally{await f.close();}
+});
+
+
+async function stalledRecovery(f:Awaited<ReturnType<typeof fixture>>){
+  const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);
+  await f.supervisor.observe(t.taskId,'ses_parent');f.clock.time=400000;await f.native.tick();return t;
+}
+async function consumeRecovery(f:Awaited<ReturnType<typeof fixture>>,index:number,taskId:string,plan?:Parameters<NativeSupervision['acknowledge']>[3]){
+  const a=f.ledger.snapshot().alerts[index]!;
+  f.nativeApi.rows.get('ses_parent')!.push({id:a.receipt.messageId,type:'synthetic',metadata:{source:'supervisor'}},{id:'msg_inspect_'+index,type:'assistant'});
+  await f.native.event({type:'session.inbox.delivered',data:{sessionID:'ses_parent',inboxID:a.receipt.messageId}});
+  await f.native.status('ses_parent',taskId,'msg_inspect_'+index);
+  return f.native.acknowledge('ses_parent',a.receipt.alertId,'msg_inspect_'+index,plan);
+}
+
+test('acknowledgement stays unresolved; bounded recovery reminders preserve A across B/C and cannot busy-loop',async()=>{
+ let now=1800000000000;const f=await fixture(()=>now);try{
+  const task=await stalledRecovery(f);
+  f.nativeApi.rows.get('ses_parent')!.push({id:'msg_B',type:'user'},{id:'msg_C',type:'user'});
+  const ack=await consumeRecovery(f,0,task.taskId);assert.equal(ack.resolved,false);
+  const first=f.ledger.snapshot().alerts[0]!,deadline=first.handledAt;
+  now+=30000;await f.native.acknowledge('ses_parent',first.receipt.alertId,'msg_inspect_0');assert.equal(f.ledger.snapshot().alerts[0]!.handledAt,deadline);
+  await f.native.tick();assert.equal(f.sent.length,1);
+  now+=30001;await Promise.all([f.native.tick(),f.native.tick()]);assert.equal(f.sent.length,2);
+  assert.match(String(f.sent[1]!.text),/Recovery follow-up 1\/2/);assert.match(String(f.sent[1]!.text),/supervisor_cancel/);
+  await consumeRecovery(f,1,task.taskId);now+=60001;await f.native.tick();assert.equal(f.sent.length,3);
+  await consumeRecovery(f,2,task.taskId);now+=600000;await f.native.tick();assert.equal(f.sent.length,3);
+  const status=(await f.native.status('ses_parent',task.taskId))[0]!;
+  assert.equal(status.recovery?.state,'needs_attention');assert.equal(status.recovery?.restartAllowed,false);
+  for(const a of f.ledger.snapshot().alerts){assert.notEqual(a.resolved,true);assert.equal(a.receipt.rootId,'msg_A');assert.equal(a.receipt.attemptId,task.attemptId);}
+  assert.equal(f.ledger.snapshot().alerts[1]!.recoveryOf,first.receipt.alertId);
+ }finally{await f.close();}
+});
+
+test('a recovery deadline survives reload without duplicate notification or ownership migration',async()=>{
+ let now=1800000000000;const f=await fixture(()=>now);try{
+  const t=await stalledRecovery(f);await consumeRecovery(f,0,t.taskId);
+  await f.ledger.update(s=>{s.invocations[0]!.progressWall=Date.now()-400000;});
+  now+=60001;
+  const reloaded=new NativeSupervision(await NativeLedger.load(f.directory,integration,key),f.nativeApi,new Supervisor(f.legacyApi,f.clock),()=>now);
+  try{await reloaded.enable(f.port);await reloaded.tick();await reloaded.tick();assert.equal(f.sent.length,2);assert.equal((f.sent[1]!.metadata as Record<string,unknown>).rootId,'msg_A');}
+  finally{reloaded.dispose();}
+ }finally{await f.close();}
+});
+
+test('fresh progress resolves the episode and cancels a queued recovery reminder',async()=>{
+ let now=1800000000000;const f=await fixture(()=>now);try{
+  const t=await stalledRecovery(f);await consumeRecovery(f,0,t.taskId);now+=60001;await f.native.tick();assert.equal(f.sent.length,2);
+  const reminder=f.ledger.snapshot().alerts[1]!;
+  f.legacyApi.snapshots.set('ses_child',snapshot('ses_child',{activity:['real new output'],messageIds:['msg_progress']}));
+  await f.supervisor.observe(t.taskId,'ses_parent');await f.native.tick();
+  assert.ok(f.cancelled.includes(reminder.receipt.messageId));assert.ok(f.ledger.snapshot().alerts.every(a=>a.resolved));
+  now+=600000;await f.native.tick();assert.equal(f.sent.length,2);
+ }finally{await f.close();}
+});
+
+test('recovery inspection exposes queued followups and preparing tools without leaking their payloads',async()=>{
+ const f=await fixture();try{
+  const t=await stalledRecovery(f);
+  f.nativeApi.rows.set('ses_child',[{id:'msg_childTool',type:'assistant',finish:undefined,content:[{type:'tool',name:'shell',state:{status:'streaming',input:'private command'},time:{created:1}}]}]);
+  f.nativeApi.inputRows.set('ses_child',[{id:'msg_queued',delivery:'steer',createdAt:1}]);
+  const result=(await f.native.status('ses_parent',t.taskId))[0]!;
+  assert.equal(result.diagnostics?.available,true);assert.match(JSON.stringify(result.diagnostics),/still queued/);
+  assert.doesNotMatch(JSON.stringify(result.diagnostics),/private command/);assert.equal(result.recovery?.restartAllowed,false);
+ }finally{await f.close();}
+});
+
+test('cancellation uncertainty remains monitored; confirmed stop permits a fresh child under the same original root',async()=>{
+ let now=1800000000000;const f=await fixture(()=>now);try{
+  const t=await stalledRecovery(f);await consumeRecovery(f,0,t.taskId);
+  const cancelled=await f.native.cancel('ses_parent',t.taskId);assert.equal(cancelled.safeToRetry,false);
+  await f.native.tick();assert.equal(f.sent.length,2);assert.equal(f.ledger.snapshot().alerts[1]!.health,'cancel_unknown');
+  f.legacyApi.snapshots.set('ses_child',snapshot('ses_child',{status:'idle',terminal:'failed',executionStopConfirmed:true,untrackedExecutionPossible:false,messageIds:['msg_stopped']}));
+  await f.supervisor.observe(t.taskId,'ses_parent');await f.native.tick();
+  const state=(await f.native.status('ses_parent',t.taskId))[0]!;assert.equal(state.safeToRetry,true);assert.equal(state.recovery?.restartAllowed,true);
+  const a=f.ledger.snapshot().alerts[1]!;f.nativeApi.rows.get('ses_parent')!.push({id:a.receipt.messageId,type:'synthetic',metadata:{source:'supervisor'}},{id:'msg_replacement',type:'assistant'});
+  const replacement=await f.native.prepare(input,{...f.ctx,messageID:'msg_replacement',id:'call_replacement'});await f.native.bind(replacement,'ses_newChild',f.ctx.signal);
+  assert.equal(replacement.rootId,t.rootId);assert.notEqual(replacement.attemptId,t.attemptId);assert.equal(f.ledger.snapshot().invocations.find(row=>row.taskId===replacement.taskId)!.childSessionId,'ses_newChild');
+ }finally{await f.close();}
+});
+
+
+test('recovery acknowledgements require a concrete plan and cannot claim unrequested cancellation or repeat observation',async()=>{
+ let now=1800000000000;const f=await fixture(()=>now);try{
+  const t=await stalledRecovery(f);
+  await assert.rejects(consumeRecovery(f,0,t.taskId,{action:'cancel_requested',reason:'Not actually cancelled'}),/Call supervisor_cancel/);
+  const initial=f.ledger.snapshot().alerts[0]!;
+  await f.native.acknowledge('ses_parent',initial.receipt.alertId,'msg_inspect_0',{action:'observe',reason:'One bounded inspection window'});
+  assert.equal(f.ledger.snapshot().alerts[0]!.recoveryAction,'observe');
+  now+=60001;await f.native.tick();
+  await assert.rejects(consumeRecovery(f,1,t.taskId,{action:'observe',reason:'Blindly wait again'}),/Persistent stall/);
+  const reminder=f.ledger.snapshot().alerts[1]!;
+  await f.native.acknowledge('ses_parent',reminder.receipt.alertId,'msg_inspect_1',{action:'blocked',reason:'Stop coverage is not yet verified; inspect the original command tree'});
+  const saved=await NativeLedger.load(f.directory,integration,key);
+  assert.equal(saved.snapshot().alerts[1]!.recoveryAction,'blocked');assert.match(saved.snapshot().alerts[1]!.recoveryReason!,/Stop coverage/);
+ }finally{await f.close();}
+});
+
+
+test('cancellation rechecks stop after removing owned queued followups',async()=>{
+ const f=await fixture();try{
+  const t=await stalledRecovery(f);await consumeRecovery(f,0,t.taskId);
+  let cleared=false;
+  f.nativeApi.cancelTaskInputs=async child=>{
+   assert.equal(child,'ses_child');cleared=true;
+   f.legacyApi.snapshots.set(child,snapshot(child,{status:'idle',terminal:'failed',executionStopConfirmed:true,untrackedExecutionPossible:false,messageIds:['msg_cancelled']}));
+   return {cancelledIds:['msg_ownFollowup'],retainedIds:[]};
+  };
+  const result=await f.native.cancel('ses_parent',t.taskId);
+  assert.equal(cleared,true);assert.equal(result.safeToRetry,true);assert.deepEqual(result.queuedInputs,{cancelledIds:['msg_ownFollowup'],retainedIds:[]});
+ }finally{await f.close();}
 });

@@ -42,6 +42,13 @@ try{
  let called;for(let i=0;i<50;i++){try{called=JSON.parse(await readFile(join(root,'call-result.json'),'utf8'));break;}catch{}await new Promise(r=>setTimeout(r,200));}
  console.log(JSON.stringify({nativeCallAccepted:called?.ok===true,childSessionId:called?.result?.metadata?.sessionID}));if(!called?.ok)throw Error('Native wrapped dispatch failed: '+called?.error);
  const childInfo=await api.session(called.result.metadata.sessionID);if(childInfo.parentID!==id)throw Error('Native result belongs to a different invocation');
+ const queuedTask=async task=>request('/api/session/'+childInfo.id+'/prompt',{text:'<oc-ui-internal>\n'+JSON.stringify({version:1,sessionId:id,taskId:task})+'\nPrivate routing\n</oc-ui-internal>\nIsolated queued follow-up',delivery:'queue',resume:false});
+ const ownedInput=(await queuedTask(rootId)).data,foreignInput=(await queuedTask('msg_otherRoot')).data;
+ const cleared=await api.cancelTaskInputs(childInfo.id,id,rootId);
+ if(!cleared.cancelledIds.includes(ownedInput.id)||!cleared.retainedIds.includes(foreignInput.id))throw Error('Scoped recovery inbox cleanup mismatch');
+ await api.cancelInbox(childInfo.id,foreignInput.id);
+ console.log(JSON.stringify({ownedFollowupCancelled:true,foreignFollowupRetained:true}));
+
  const noticeId='msg_'+randomBytes(12).toString('hex');
  await request('/api/session/'+id+'/synthetic',{id:noticeId,text:'Isolated queue contract check',delivery:'queue',resume:false,metadata:{source:'supervisor',alertId:'fixture_alert'}});
  const queued=await api.alertDelivery(id,noticeId);if(!queued?.queued||queued.record.delivery!=='queue')throw Error('Synthetic alert was not queued');

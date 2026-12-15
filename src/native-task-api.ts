@@ -3,6 +3,30 @@ const object=(v:unknown):Record<string,unknown>=>{if(!v||typeof v!=='object'||Ar
 const session=(v:string)=>{if(!/^ses_[A-Za-z0-9_-]{1,160}$/.test(v))throw Error('Invalid native task session');return encodeURIComponent(v);};
 export interface NativeJob { id:string; kind:string; sessionID:string; childSessionID?:string; status:'running'|'completed'|'error'|'cancelled'; started:number }
 export class NativeTaskApi extends V2ObservationApi {
+  async cancelTaskInputs(child:string,parent:string,root:string):Promise<{cancelledIds:string[];retainedIds:string[]}>{
+    const current=await this.session(child);if(current.parentID!==parent)throw Error('Native cancellation child ancestry mismatch');
+    const response=object(await this.read(`/api/session/${session(child)}/inbox`,AbortSignal.timeout(5000)));
+    if(!Array.isArray(response.data)||response.data.length>1024)throw Error('Native cancellation inbox bound');
+    const cancelledIds:string[]=[],retainedIds:string[]=[];
+    for(const value of response.data){
+      const row=object(value);if(row.sessionID!==child||typeof row.id!=='string'||!/^msg_[A-Za-z0-9_-]{1,176}$/.test(row.id))throw Error('Native cancellation inbox identity mismatch');
+      const payload=object(row.payload),metadata=payload.metadata as {ocUiTask?:unknown}|undefined;
+      let task=metadata?.ocUiTask;
+      if(!task&&typeof payload.text==='string'){
+        const match=/^\s*<oc-ui-internal>\s*(\{[^\n]*\})\s*\n/.exec(payload.text.slice(0,16384));
+        if(match&&payload.text.includes('</oc-ui-internal>'))try{task=JSON.parse(match[1]!);}catch{/* Unverified input is retained. */}
+      }
+      const scope=task as {version?:unknown;sessionId?:unknown;taskId?:unknown}|undefined;
+      if(row.type==='user'&&scope?.version===1&&scope.sessionId===parent&&scope.taskId===root){await this.cancelInbox(child,row.id);cancelledIds.push(row.id);}
+      else retainedIds.push(row.id);
+    }
+    return {cancelledIds,retainedIds};
+  }
+  async pendingInputs(child:string):Promise<{id:string;delivery:string;createdAt:number}[]>{
+    const response=object(await this.read(`/api/session/${session(child)}/inbox`,AbortSignal.timeout(5000)));
+    if(!Array.isArray(response.data)||response.data.length>1024)throw Error('Native recovery inbox bound');
+    return response.data.map(value=>{const row=object(value),time=object(row.time);if(typeof row.id!=='string'||!['queue','steer'].includes(String(row.delivery))||typeof time.created!=='number'||!Number.isFinite(time.created))throw Error('Invalid native recovery input');return {id:row.id,delivery:String(row.delivery),createdAt:time.created};});
+  }
   async hasGuiTask(parent:string,root:string):Promise<boolean>{
     if(!/^msg_[A-Za-z0-9_-]{1,176}$/.test(root))throw Error('Invalid native task root');
     const r=object(object(await this.read(`/api/session/${session(parent)}/message/${root}`,AbortSignal.timeout(5000))).data);
