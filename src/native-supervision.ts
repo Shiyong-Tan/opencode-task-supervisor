@@ -125,8 +125,14 @@ export class NativeSupervision {
     if(child.parentID!==current.parentSessionId||child.id===current.parentSessionId)throw Error('Native child ancestry mismatch');
     const jobs=await this.api.jobs(current.parentSessionId,signal),running=jobs.some(j=>j.kind==='subagent'&&j.childSessionID===childId&&j.status==='running');
     const old=this.ledger.snapshot().invocations.filter(t=>!t.joinedTo&&t.childSessionId===childId).at(-1);
-    if(old&&!old.settled&&old.cancellation&&old.cancellation!=='none')throw Error('Cancelled native attempt cannot accept followup work before verified settlement');
-    if(old&&!old.settled&&!running){await this.supervisor.observe(old.taskId,old.parentSessionId);const previous=this.supervisor.registry.get(old.taskId,old.parentSessionId);if(previous.phase!=='terminal')throw Error('Previous native child lifecycle is uncertain');await this.settle([previous]);}
+    if(old&&!old.settled&&running&&old.cancellation&&old.cancellation!=='none')throw Error('Cancelled native attempt cannot accept followup work before verified settlement');
+    if(old&&!old.settled&&!running){
+      await this.supervisor.observe(old.taskId,old.parentSessionId);
+      const previous=this.supervisor.registry.get(old.taskId,old.parentSessionId);
+      if(previous.interruptedShell&&previous.cancellation==='none')this.supervisor.registry.closeInterrupted(previous);
+      if(previous.phase!=='terminal')throw Error('Previous native child lifecycle is uncertain; use a fresh child for independent work');
+      await this.settle([previous]);
+    }
     if(!old&&running)throw Error('Running native child lacks original ownership');
     const baseline=(await this.api.messagePage(childId,undefined,signal)).data[0]?.id;
     const updated=await this.ledger.update(s=>{const t=s.invocations.find(t=>t.taskId===current.taskId)!;
@@ -216,6 +222,9 @@ export class NativeSupervision {
     if(uncertainProcess){snapshot.process='unknown';snapshot.processReviewNeeded=true;}
     if(invocation.submission!=='accepted'||!afterBaseline||uncertainProcess||jobs.some(j=>j.status==='running')||own.some(j=>j.status==='running')){
       snapshot.terminal=undefined;snapshot.result=undefined;snapshot.executionStopConfirmed=false;
+      delete snapshot.abortedShellMessageId;
+    }else if(latest!==snapshot.abortedShellMessageId||invocation.commands?.some(c=>!c.stopped)){
+      delete snapshot.abortedShellMessageId;
     }
   }
   async event(value:unknown){
@@ -332,7 +341,8 @@ export class NativeSupervision {
       const diagnostics=taskId&&t.childSessionId?await inspectNativeRecovery(this.api,t.parentSessionId,t.childSessionId,this.recoveryNow()).catch(()=>({available:false})):undefined;
       return {...t,...result,...(restored?{result:restored}:{}),diagnostics,
         recovery:latest?{...recoveryCheckpoint(latest,this.recoveryNow()),restartAllowed:result?.safeToRetry===true,
-          next:result?.safeToRetry?'Use native subagent WITHOUT sessionID for a fresh child; preserve the original prompt task ID and carry forward only unfinished work.':t.cancellation&&t.cancellation!=='none'?'Verify stop evidence on this same task. Do not create a replacement while stop remains uncertain.':'Inspect diagnostics; do not keep queueing instructions into an unresponsive child. Choose bounded observation or supervisor_cancel, then verify safeToRetry before a fresh native dispatch.'}:undefined,
+          next:result?.interruptedShell?'The shell was interrupted. Continue authorized work under the original task ID, respecting denied permissions. Check existing outputs and avoid duplicate execution.':
+            result?.safeToRetry?'Use native subagent WITHOUT sessionID for a fresh child; preserve the original prompt task ID and carry forward only unfinished work.':t.cancellation&&t.cancellation!=='none'?'Continue authorized non-overlapping work in a fresh child under the original task ID. Check partial output and process activity before repeating work. Respect denied permissions.':'Inspect diagnostics; do not keep queueing instructions into an unresponsive child. Independent authorized work can proceed in a fresh child. Check for overlap before retrying the same operation.'}:undefined,
         alerts:alerts.map(a=>({alertId:a.receipt.alertId,state:a.state,health:a.health,resolved:a.resolved===true,recoveryStep:a.recoveryStep??0,action:a.recoveryAction,reason:a.recoveryReason}))};
     }));
   }
@@ -346,7 +356,9 @@ export class NativeSupervision {
       await this.ledger.update(s=>{s.invocations.find(t=>t.taskId===taskId)!.cancellation=task.cancellation;});
       const queuedInputs=task.childSessionId?await this.api.cancelTaskInputs(task.childSessionId,parent,task.native.rootId).catch(()=>({available:false})):undefined;
       await this.supervisor.observe(taskId,parent);
-      return {...result,...this.supervisor.result(taskId,parent),requestAccepted:task.cancellation==='acknowledged',safeToRetry:task.stoppedAfterCancel===true,ownedProcessesStopped:task.stoppedAfterCancel?true:null,queuedInputs};
+      return {...result,...this.supervisor.result(taskId,parent),
+        ...(!task.stoppedAfterCancel?{next:'Inspect partial results. Continue independent work in a fresh child under the original task ID. Avoid duplicate execution and respect denied permissions.'}:{}),
+        requestAccepted:task.cancellation==='acknowledged',safeToRetry:task.stoppedAfterCancel===true,ownedProcessesStopped:task.stoppedAfterCancel?true:null,queuedInputs};
     }catch(error){if(task.cancellation==='none'){task.cancellation='unknown';task.health='cancel_unknown';}
       await this.ledger.update(s=>{s.invocations.find(t=>t.taskId===taskId)!.cancellation=task.cancellation;});throw error;}
   }

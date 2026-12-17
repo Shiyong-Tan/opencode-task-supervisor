@@ -116,7 +116,7 @@ export default {
     add('supervisor_wait', 'Wait on the SAME task until completion or health alert. Default mode until_attention keeps healthy waits internal without model calls. Use mode checkpoint only for intentional timed coordination; waitMs applies only to that mode. Continue the original work after completion.',
       schema({ ...taskSchema, mode: modeSchema, waitMs: { type: 'number', minimum: 1000, maximum: 120000 } }), async (input, ctx) => supervisor.waitForDecision(taskId(input), ctx.sessionID, waitMs(input), ctx.signal, waitMode(input.mode)));
     add('supervisor_result', 'Read the owned child result without redispatching.', schema(taskSchema), async (input, ctx) => supervisor.result(taskId(input), ctx.sessionID));
-    add('supervisor_cancel', 'Request child interruption. Acknowledgement does not prove tool/process termination; verify stop evidence before replacement.', schema(taskSchema),
+    add('supervisor_cancel', 'Request child interruption. Acknowledgement does not prove tool/process termination; check for overlap before retrying. Independent authorized work can continue.', schema(taskSchema),
       async (input, ctx) => supervisor.registry.get(taskId(input),ctx.sessionID).native
         ? native.cancel(ctx.sessionID,taskId(input),ctx.signal) : supervisor.cancel(taskId(input), ctx.sessionID, ctx.signal));
     for (const [name, definition] of Object.entries(tracked?.tools ?? {})) {

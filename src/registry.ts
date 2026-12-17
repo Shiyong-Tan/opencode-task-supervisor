@@ -65,6 +65,13 @@ export class Registry {
     evidence.forEach(key => task.seen.add(key));
     task.process = snapshot.process;
     task.reason = undefined;
+    if (task.native) task.interruptedShell = !!snapshot.abortedShellMessageId && !snapshot.terminal &&
+      snapshot.status === 'idle' && !snapshot.pendingTools && !snapshot.permissionIds.length && !snapshot.questionIds?.length &&
+      snapshot.process !== 'active' && !snapshot.processReviewNeeded;
+    if (task.interruptedShell && task.cancellation === 'acknowledged') {
+      this.closeInterrupted(task);
+      return;
+    }
     // Completion requires final assistant evidence and idle, with no unresolved tools/permissions.
     if (snapshot.terminal && snapshot.status === 'idle' && !snapshot.pendingTools && !snapshot.permissionIds.length && !snapshot.questionIds?.length && task.cancellation === 'none') {
       task.phase = 'terminal'; task.health = 'ended'; task.outcome = snapshot.terminal;
@@ -95,10 +102,18 @@ export class Registry {
         'No new observable activity; process liveness unknown or inactive; inspect before recovery';
     } else task.health = 'running';
   }
+  // Release the native session for a parent-directed continuation. No success
+  // report or process-stop certificate can be inferred from an aborted tool.
+  closeInterrupted(task: Task): void {
+    if (!task.native || !task.interruptedShell || task.phase === 'terminal') return;
+    task.phase = 'terminal'; task.health = 'ended'; task.outcome = 'failed';
+    task.reason = 'Native shell interrupted. Respect any denial and inspect partial results before continuing.';
+  }
   queryFailed(id: Identity, reason: string): void {
     const task = this.current(id);
     if (!task || task.phase === 'terminal') return;
     task.lastCheckedAt = this.clock.now();
+    if (task.native) task.interruptedShell = false;
     task.permissionObservation = 'unavailable';
     task.health = task.cancellation === 'none' ? 'unreachable' : 'cancel_unknown';
     task.reason = reason;
@@ -109,5 +124,6 @@ export function report(task: Task) {
   const { seen: _, result: __, monitorAlert: ___, ...view } = task;
   return { ...view, safeToRetry: task.stoppedAfterCancel === true,
     recovery: task.stoppedAfterCancel ? 'Verified old execution stopped; register a new task if still needed.' :
+      task.native ? 'Parent may delegate independent authorized work. Check existing processes and outputs before repeating any operation. Respect denied permissions.' :
       'Parent must inspect results and verify old execution stopped; no automatic redispatch.' };
 }

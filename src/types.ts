@@ -11,6 +11,7 @@ export interface TaskResult {
 }
 export interface Snapshot {
   processReviewNeeded?: boolean;
+  abortedShellMessageId?: string;
   /** Explicit adapter evidence; absence never means process safety. */
   untrackedExecutionPossible?: boolean;
   executionStopConfirmed?: boolean;
@@ -42,6 +43,7 @@ export interface Task extends Identity {
   monitorAlert?: Health;
   stallReports?: number;
   stoppedAfterCancel?: boolean;
+  interruptedShell?: boolean;
   phase: Phase;
   health: Health;
   createdAt: number;

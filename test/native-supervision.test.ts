@@ -1,3 +1,4 @@
+import { snapshotFromV2 } from '../src/v2-observation.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp,rm,readFile,writeFile,realpath } from 'node:fs/promises';
@@ -481,5 +482,51 @@ test('a reused child with no observed messages cannot complete from an old basel
     f.legacyApi.snapshots.set('ses_child',snapshot('ses_child',{status:'idle',terminal:'completed',messageIds:[]}));
     await f.supervisor.observe(a.taskId,'ses_parent');
     assert.equal(f.supervisor.registry.get(a.taskId,'ses_parent').phase,'active');
+  }finally{await f.close();}
+});
+
+function interruptedChild() {
+  const messages = ['completed','completed','error'].map((status,i)=>({
+    id:'msg_shell'+i,type:'assistant',time:{created:i+1},content:[{
+      type:'tool',name:'shell',id:'call_'+i,state:{status,input:{},...(i===2
+        ? {error:{type:'aborted',message:'The user declined this tool call'}}
+        : {metadata:{status:'completed',exit:i}})}
+    }]
+  }));
+  return snapshotFromV2('ses_child',messages,{},[],[]);
+}
+
+test('an idle aborted shell without an idle record permits a parent-directed continuation',async()=>{
+  const f=await fixture();try {
+    const old=await stalledRecovery(f);
+    f.legacyApi.snapshots.set('ses_child',interruptedChild());
+    f.nativeApi.rows.get('ses_parent')!.push({id:'msg_redirect',type:'assistant'});
+    const next=await f.native.prepare(input,{...f.ctx,messageID:'msg_redirect',id:'call_redirect'});
+    await f.native.bind(next,'ses_child',f.ctx.signal);
+    const prior=f.ledger.snapshot().invocations.find(t=>t.taskId===old.taskId)!;
+    assert.equal(prior.settled,true);assert.equal(prior.outcome,'failed');
+    assert.equal(f.supervisor.status(old.taskId,'ses_parent').safeToRetry,false);
+    assert.equal(f.supervisor.status(next.taskId,'ses_parent').phase,'active');
+  }finally{await f.close();}
+});
+
+test('interrupted shell closes on cancel without claiming process termination or bypassing live work',async()=>{
+  const f=await fixture();try {
+    const t=await stalledRecovery(f),child=interruptedChild();
+    f.legacyApi.snapshots.set('ses_child',{...child,process:'active'});
+    await f.native.cancel('ses_parent',t.taskId);
+    for(const changes of [{process:'active' as const},{status:'busy' as const},{pendingTools:1},
+      {permissionIds:['req_1']},{questionIds:['form_1']},{messageIds:['msg_later']},{processReviewNeeded:true}]){
+      f.legacyApi.snapshots.set('ses_child',{...child,...changes});
+      await f.supervisor.observe(t.taskId,'ses_parent');
+      assert.equal(f.supervisor.status(t.taskId,'ses_parent').phase,'active');
+    }
+    f.legacyApi.snapshots.set('ses_child',child);
+    await f.supervisor.observe(t.taskId,'ses_parent');await f.native.tick();
+    const state=(await f.native.status('ses_parent',t.taskId))[0]!;
+    assert.match(state.recovery!.next,/Continue authorized work/);
+    assert.equal(state.phase,'terminal');assert.equal(state.outcome,'failed');
+    assert.equal(state.safeToRetry,false);assert.equal(state.result,null);
+    assert.equal(f.ledger.snapshot().invocations.find(x=>x.taskId===t.taskId)?.settled,true);
   }finally{await f.close();}
 });

@@ -101,7 +101,13 @@ export function snapshotFromV2(sessionId: string, messagesValue: unknown, active
     result = { messageId: text(lastAssistant?.id ?? lastIdle.id), text: output, outcome: terminal,
       ...(lastIdle.outcome === 'succeeded' ? {} : { error: lastIdle.outcome === 'interrupted' ? 'ExecutionInterrupted' : 'ExecutionFailed' }) };
   }
-  return { sessionId, status, activity, assistantActivity, messageIds, permissions, permissionIds, questionIds, pendingTools,
+  // A refused native shell can end the child without an idle record. This
+  // identifies the interrupted call only, never the fate of external processes.
+  const tail = lastAssistant && list(lastAssistant.content).map(record).at(-1);
+  const state = tail?.type === 'tool' && tail.name === 'shell' ? record(tail.state) : undefined;
+  const aborted = state?.status === 'error' && (state.error as RecordValue | undefined)?.type === 'aborted';
+  return { ...(aborted && !lastIdle ? { abortedShellMessageId: text(lastAssistant!.id) } : {}),
+    sessionId, status, activity, assistantActivity, messageIds, permissions, permissionIds, questionIds, pendingTools,
     terminal, result, process: 'unknown', untrackedExecutionPossible,
     executionStopConfirmed: !untrackedExecutionPossible && !registeredExecution };
 }
