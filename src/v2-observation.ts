@@ -105,8 +105,12 @@ export function snapshotFromV2(sessionId: string, messagesValue: unknown, active
   // identifies the interrupted call only, never the fate of external processes.
   const tail = lastAssistant && list(lastAssistant.content).map(record).at(-1);
   const state = tail?.type === 'tool' && tail.name === 'shell' ? record(tail.state) : undefined;
-  const aborted = state?.status === 'error' && (state.error as RecordValue | undefined)?.type === 'aborted';
-  return { ...(aborted && !lastIdle ? { abortedShellMessageId: text(lastAssistant!.id) } : {}),
+  const error = state?.status === 'error' ? state.error as RecordValue | undefined : undefined;
+  // Only expose a fixed category. Raw tool errors can contain commands or private paths.
+  const cause = error?.type === 'aborted'
+    ? error.message === 'The user declined this tool call' ? 'shell_denied' : 'shell_aborted'
+    : lastAssistant?.finish === 'error' ? 'assistant_error' : undefined;
+  return { ...(cause && !lastIdle ? { interruption: {messageId:text(lastAssistant!.id),cause} } : {}),
     sessionId, status, activity, assistantActivity, messageIds, permissions, permissionIds, questionIds, pendingTools,
     terminal, result, process: 'unknown', untrackedExecutionPossible,
     executionStopConfirmed: !untrackedExecutionPossible && !registeredExecution };

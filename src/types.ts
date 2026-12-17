@@ -11,7 +11,7 @@ export interface TaskResult {
 }
 export interface Snapshot {
   processReviewNeeded?: boolean;
-  abortedShellMessageId?: string;
+  interruption?: { messageId: string; cause: 'shell_denied' | 'shell_aborted' | 'assistant_error' };
   /** Explicit adapter evidence; absence never means process safety. */
   untrackedExecutionPossible?: boolean;
   executionStopConfirmed?: boolean;
@@ -44,6 +44,7 @@ export interface Task extends Identity {
   stallReports?: number;
   stoppedAfterCancel?: boolean;
   interruptedShell?: boolean;
+  interruptionId?: string;
   phase: Phase;
   health: Health;
   createdAt: number;

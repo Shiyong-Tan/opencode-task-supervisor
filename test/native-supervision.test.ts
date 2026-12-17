@@ -530,3 +530,51 @@ test('interrupted shell closes on cancel without claiming process termination or
     assert.equal(f.ledger.snapshot().invocations.find(x=>x.taskId===t.taskId)?.settled,true);
   }finally{await f.close();}
 });
+
+test('idle shell denial alerts the original GUI prompt on first observation and retracts after recovery',async()=>{
+  const f=await fixture();try {
+    const parent=f.nativeApi.rows.get('ses_parent')!;
+    parent[0]!.metadata={ocUiTask:{version:1,sessionId:'ses_parent',taskId:'msg_A'}};
+    const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);
+    parent.push({type:'user',id:'msg_B'},{type:'assistant',id:'msg_answerB'});
+    f.legacyApi.snapshots.set('ses_child',interruptedChild());
+    await f.native.tick();await f.native.tick();
+    assert.equal(f.sent.length,1);
+    const notice=f.sent[0]!;
+    assert.equal(notice.sessionID,'ses_parent');assert.equal(notice.resume,true);
+    assert.match(String(notice.text),/User declined the shell call/);
+    assert.match(String(notice.text),/oc-ui:reply-to=msg_A/);assert.doesNotMatch(String(notice.text),/msg_B/);
+    assert.equal((notice.metadata as any).taskId,t.taskId);
+    const saved=await NativeLedger.load(f.directory,integration,key);
+    assert.equal(saved.snapshot().alerts[0]!.interruptionId,'msg_shell2');
+    f.legacyApi.snapshots.set('ses_child',snapshot('ses_child',{messageIds:['msg_resumed']}));
+    await f.supervisor.observe(t.taskId,'ses_parent');await f.native.tick();
+    assert.deepEqual(f.cancelled,[notice.id]);assert.ok(f.ledger.snapshot().alerts[0]!.resolved);
+  }finally{await f.close();}
+});
+
+test('active work, pending requests and stale shell errors do not trigger early recovery',async()=>{
+  const f=await fixture();try {
+    const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);
+    for(const change of [{process:'active' as const},{status:'busy' as const},{pendingTools:1},
+      {permissionIds:['req_1']},{questionIds:['form_1']},{messageIds:['msg_later']}]){
+      f.legacyApi.snapshots.set('ses_child',{...interruptedChild(),...change});
+      await f.supervisor.observe(t.taskId,'ses_parent');await f.native.tick();
+      assert.equal(f.sent.length,0);
+    }
+  }finally{await f.close();}
+});
+
+test('a new assistant error supersedes a queued stall without forwarding raw error data',async()=>{
+  const f=await fixture();try {
+    const t=await stalledRecovery(f);
+    const failed=snapshotFromV2('ses_child',[{id:'msg_failure',type:'assistant',time:{created:2},
+      finish:'error',content:[],error:{message:'private file path'}}],{},[],[]);
+    f.legacyApi.snapshots.set('ses_child',failed);
+    await f.supervisor.observe(t.taskId,'ses_parent');await f.native.tick();await f.native.tick();
+    assert.equal(f.sent.length,2);assert.deepEqual(f.cancelled,[f.sent[0]!.id]);
+    assert.match(String(f.sent[1]!.text),/child assistant ended with an error/);
+    assert.doesNotMatch(String(f.sent[1]!.text),/private file path/);
+    assert.equal(f.supervisor.status(t.taskId,'ses_parent').interruptedShell,false);
+  }finally{await f.close();}
+});

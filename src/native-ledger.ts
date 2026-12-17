@@ -19,6 +19,7 @@ export interface NativeInvocation {
 export interface NativeAlert {
   receipt: NativeReceipt; health: string;
   state: 'prepared' | 'submitting' | 'submitted' | 'unknown' | 'observed' | 'handled' | 'dropped';
+  interruptionId?: string;
   handledBy?: string;
   inspectedBy?: string;
   resolved?: boolean;
@@ -55,12 +56,13 @@ function parse(value: unknown): State {
   const alerts = r.alerts.map(v => {
     const a = obj(v), receipt = parseNativeReceipt(a.receipt);
     if (!invocations.some(t => t.taskId === receipt.taskId && t.attemptId === receipt.attemptId && t.parentSessionId === receipt.parentSessionId && t.rootId === receipt.rootId && t.childSessionId === receipt.childSessionId && t.assistantId === receipt.assistantId && t.callId === receipt.callId) ||
+      (a.interruptionId!==undefined&&!id(a.interruptionId)) ||
       !['suspected_stall','unreachable','cancel_unknown'].includes(String(a.health)) ||
       !['prepared','submitting','submitted','unknown','observed','handled','dropped'].includes(String(a.state)) || (a.handledBy !== undefined && !id(a.handledBy)) || (a.inspectedBy !== undefined && !id(a.inspectedBy)) || (a.resolved!==undefined&&typeof a.resolved!=='boolean')) throw Error('Invalid native alert');
     if(['observedAt','handledAt'].some(k=>a[k]!==undefined&&(typeof a[k]!=='number'||!Number.isFinite(a[k])||(a[k] as number)<0))||
       a.recoveryOf!==undefined&&(!id(a.recoveryOf)||![1,2].includes(a.recoveryStep as number))||a.recoveryStep!==undefined&&a.recoveryOf===undefined)throw Error('Invalid native recovery checkpoint');
     if(a.recoveryAction!==undefined&&(!['observe','cancel_requested','blocked'].includes(String(a.recoveryAction))||typeof a.recoveryReason!=='string'||!a.recoveryReason.trim()||a.recoveryReason.length>1000)||a.recoveryReason!==undefined&&a.recoveryAction===undefined)throw Error('Invalid native recovery action');
-    return { receipt,health:a.health,state:a.state,...(a.handledBy?{handledBy:a.handledBy}:{}),...(a.inspectedBy?{inspectedBy:a.inspectedBy}:{}),...(a.resolved===undefined?{}:{resolved:a.resolved}),
+    return { receipt,health:a.health,state:a.state,...(a.interruptionId?{interruptionId:a.interruptionId}:{}),...(a.handledBy?{handledBy:a.handledBy}:{}),...(a.inspectedBy?{inspectedBy:a.inspectedBy}:{}),...(a.resolved===undefined?{}:{resolved:a.resolved}),
       ...(a.observedAt===undefined?{}:{observedAt:a.observedAt}),...(a.handledAt===undefined?{}:{handledAt:a.handledAt}),...(a.recoveryOf?{recoveryOf:a.recoveryOf,recoveryStep:a.recoveryStep}:{}),...(a.recoveryAction?{recoveryAction:a.recoveryAction,recoveryReason:a.recoveryReason}:{}) } as NativeAlert;
   });
   if (new Set(alerts.map(a=>a.receipt.alertId)).size!==alerts.length || new Set(alerts.map(a=>a.receipt.messageId)).size!==alerts.length) throw Error('Duplicate native alert');

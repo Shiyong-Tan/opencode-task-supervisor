@@ -65,9 +65,21 @@ export class Registry {
     evidence.forEach(key => task.seen.add(key));
     task.process = snapshot.process;
     task.reason = undefined;
-    if (task.native) task.interruptedShell = !!snapshot.abortedShellMessageId && !snapshot.terminal &&
-      snapshot.status === 'idle' && !snapshot.pendingTools && !snapshot.permissionIds.length && !snapshot.questionIds?.length &&
-      snapshot.process !== 'active' && !snapshot.processReviewNeeded;
+    if (task.native) {
+      const interruption = !snapshot.terminal && snapshot.status === 'idle' && !snapshot.pendingTools &&
+        !snapshot.permissionIds.length && !snapshot.questionIds?.length && snapshot.process !== 'active' &&
+        !snapshot.processReviewNeeded ? snapshot.interruption : undefined;
+      task.interruptedShell = !!interruption && interruption.cause !== 'assistant_error';
+      task.interruptionId = task.cancellation === 'none' ? interruption?.messageId : undefined;
+      if (interruption && task.cancellation === 'none') {
+        // Keep the existing UI health vocabulary. This evidence needs no inactivity timeout.
+        task.health = 'suspected_stall';
+        task.reason = interruption.cause === 'shell_denied' ? 'User declined the shell call. Do not repeat the denied operation.' :
+          interruption.cause === 'shell_aborted' ? 'The native shell call was aborted.' : 'The child assistant ended with an error.';
+        task.reason += ' Child is idle without a terminal report. Inspect partial results and continue authorized work.';
+        return;
+      }
+    }
     if (task.interruptedShell && task.cancellation === 'acknowledged') {
       this.closeInterrupted(task);
       return;
@@ -113,7 +125,7 @@ export class Registry {
     const task = this.current(id);
     if (!task || task.phase === 'terminal') return;
     task.lastCheckedAt = this.clock.now();
-    if (task.native) task.interruptedShell = false;
+    if (task.native) { task.interruptedShell = false; task.interruptionId = undefined; }
     task.permissionObservation = 'unavailable';
     task.health = task.cancellation === 'none' ? 'unreachable' : 'cancel_unknown';
     task.reason = reason;

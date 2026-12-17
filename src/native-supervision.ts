@@ -19,6 +19,7 @@ export interface NativeSessionPort {
 }
 const object=(v:unknown):Record<string,unknown>=>{if(!v||typeof v!=='object'||Array.isArray(v))throw Error('Invalid native supervision input');return v as Record<string,unknown>;};
 const same=(t:NativeInvocation,c:NativeCall)=>t.parentSessionId===c.sessionID&&t.assistantId===c.messageID&&t.callId===c.id;
+const sameEpisode=(task:Task,a:NativeAlert)=>task.health===a.health&&task.interruptionId===a.interruptionId;
 const alertHealth=(t:Task)=>['suspected_stall','unreachable','cancel_unknown'].includes(t.health);
 
 /** Native invocation/outbox owner. The wrapped tool still owns all dispatch and permissions. */
@@ -222,9 +223,9 @@ export class NativeSupervision {
     if(uncertainProcess){snapshot.process='unknown';snapshot.processReviewNeeded=true;}
     if(invocation.submission!=='accepted'||!afterBaseline||uncertainProcess||jobs.some(j=>j.status==='running')||own.some(j=>j.status==='running')){
       snapshot.terminal=undefined;snapshot.result=undefined;snapshot.executionStopConfirmed=false;
-      delete snapshot.abortedShellMessageId;
-    }else if(latest!==snapshot.abortedShellMessageId||invocation.commands?.some(c=>!c.stopped)){
-      delete snapshot.abortedShellMessageId;
+      delete snapshot.interruption;
+    }else if(latest!==snapshot.interruption?.messageId||invocation.commands?.some(c=>!c.stopped)){
+      delete snapshot.interruption;
     }
   }
   async event(value:unknown){
@@ -257,7 +258,7 @@ export class NativeSupervision {
   private async alert(task:Task){
     const prior=this.ledger.snapshot().alerts.filter(a=>a.receipt.taskId===task.taskId);
     const needed=task.phase!=='terminal'&&alertHealth(task)&&(task.cancellation==='none'||prior.some(a=>!a.resolved));
-    for(const a of prior.filter(a=>!a.resolved&&(!needed||a.health!==task.health))){
+    for(const a of prior.filter(a=>!a.resolved&&(!needed||!sameEpisode(task,a)))){
       if(!['handled','dropped'].includes(a.state)){
         if(a.state==='prepared')await this.drop(a);
         else if(this.port)try{await this.port.inbox.cancel({sessionID:a.receipt.parentSessionId,inboxID:a.receipt.messageId});await this.drop(a);}catch{/* Delivery may already have occurred. Status reads must revalidate. */}
@@ -265,7 +266,7 @@ export class NativeSupervision {
       await this.ledger.update(s=>{s.alerts.find(row=>row.receipt.alertId===a.receipt.alertId)!.resolved=true;});
     }
     if(!needed)return;
-    const pending=prior.filter(a=>!a.resolved&&a.health===task.health&&a.state!=='dropped').at(-1);
+    const pending=prior.filter(a=>!a.resolved&&sameEpisode(task,a)&&a.state!=='dropped').at(-1);
     if(pending){
       if(pending.state==='prepared')await this.submit(pending,task);
       else if(['submitting','unknown','submitted'].includes(pending.state)){
@@ -281,18 +282,18 @@ export class NativeSupervision {
       return;
     }
     // One alert per health episode. Handling does not cause a notification loop.
-    if(prior.some(a=>!a.resolved&&a.health===task.health))return;
+    if(prior.some(a=>!a.resolved&&sameEpisode(task,a)))return;
     const t=this.ledger.snapshot().invocations.find(t=>t.taskId===task.taskId);if(!t?.childSessionId)return;
     const receipt:NativeReceipt={schemaVersion:1,integrationId:this.ledger.integrationId,parentSessionId:t.parentSessionId,rootId:t.rootId,assistantId:t.assistantId,callId:t.callId,
       childSessionId:t.childSessionId,taskId:t.taskId,attemptId:t.attemptId,alertId:randomUUID(),messageId:'msg_'+randomBytes(16).toString('hex')};
-    const a:NativeAlert={receipt,health:task.health,state:'prepared'};
-    const created=await this.ledger.update(s=>{if(s.alerts.some(old=>old.receipt.taskId===task.taskId&&!old.resolved&&old.health===task.health))return false;s.alerts.push(a);return true;});
+    const a:NativeAlert={receipt,health:task.health,interruptionId:task.interruptionId,state:'prepared'};
+    const created=await this.ledger.update(s=>{if(s.alerts.some(old=>old.receipt.taskId===task.taskId&&!old.resolved&&sameEpisode(task,old)))return false;s.alerts.push(a);return true;});
     if(created)await this.submit(a,task);
   }
   private async recover(task:Task,previous:NativeAlert){
     const initial=previous.recoveryOf??previous.receipt.alertId,step=(previous.recoveryStep??0)+1;
     const receipt={...previous.receipt,alertId:randomUUID(),messageId:'msg_'+randomBytes(16).toString('hex')};
-    const next:NativeAlert={receipt,health:task.health,state:'prepared',recoveryOf:initial,recoveryStep:step as 1|2};
+    const next:NativeAlert={receipt,health:previous.health,interruptionId:previous.interruptionId,state:'prepared',recoveryOf:initial,recoveryStep:step as 1|2};
     const created=await this.ledger.update(s=>{
       const prior=s.alerts.find(a=>a.receipt.alertId===previous.receipt.alertId);
       if(!prior||!recoveryCheckpoint(prior,this.recoveryNow()).due||s.alerts.some(a=>a.recoveryOf===initial&&(a.recoveryStep??0)>=step))return false;
@@ -300,7 +301,7 @@ export class NativeSupervision {
     });
     if(created)await this.submit(next,task);
   }
-  private canInspect(task:Task,alert:NativeAlert){return task.phase!=='terminal'&&task.health===alert.health&&(task.cancellation==='none'||task.health==='cancel_unknown');}
+  private canInspect(task:Task,alert:NativeAlert){return task.phase!=='terminal'&&sameEpisode(task,alert)&&(task.cancellation==='none'||task.health==='cancel_unknown');}
   private async submit(alert:NativeAlert,task:Task){
     if(!this.port||!this.canInspect(task,alert))return this.drop(alert);
     let guiTask=false;
@@ -317,7 +318,7 @@ export class NativeSupervision {
     if(!this.port||!ready||!this.canInspect(ready,alert))return this.drop(alert);
     task=ready;
     try{
-      const response=object(await this.port.synthetic({sessionID:r.parentSessionId,id:r.messageId,delivery:'queue',resume:true,...nativeAlertPrompt(r,task.title||'Native subagent',alert.health,task.reason,guiTask,alert.recoveryStep)}));
+      const response=object(await this.port.synthetic({sessionID:r.parentSessionId,id:r.messageId,delivery:'queue',resume:true,...nativeAlertPrompt(r,task.title||'Native subagent',alert.interruptionId?'child_interrupted':alert.health,task.reason,guiTask,alert.recoveryStep)}));
       if(response.id!==r.messageId||response.sessionID!==r.parentSessionId||response.type!=='synthetic'||response.delivery!=='queue')throw Error('Native synthetic acknowledgement mismatch');
       await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===r.alertId)!;if(a.state==='submitting')a.state='submitted';});
     }catch{await this.ledger.update(s=>{const a=s.alerts.find(a=>a.receipt.alertId===r.alertId)!;if(a.state==='submitting')a.state='unknown';});}
