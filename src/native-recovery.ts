@@ -24,7 +24,7 @@ export async function inspectNativeRecovery(api:NativeTaskApi,parent:string,chil
     return {name:part.name,status:state?.status,started:typeof time?.ran==='number',completed:typeof time?.completed==='number'};
   }):[];
   return {available:true,latestAssistantId:latest?.id??null,latestFinish:latest?.finish??null,tools,
-    runningJobs:jobs.filter(job=>job.status==='running').map(job=>({id:job.id,kind:job.kind})),
+    runningJobs:jobs.filter(job=>job.status==='running').map(job=>({id:job.id,kind:job.kind,...(job.kind==='shell'&&job.persistent===true?{persistent:true}:{})})),
     pendingInputs:inbox.map(row=>({id:row.id,delivery:row.delivery,ageMs:Math.max(0,now-row.createdAt)})),
     next:inbox.length?'A follow-up is still queued. Do not send another instruction blindly; inspect why the child cannot consume it.':
       tools.some(tool=>tool.status==='streaming'&&!tool.started)?'Tool arguments are still streaming; tool execution is not established. Inspect model/transport progress.':'Inspect model, tool and process evidence before choosing recovery.'};

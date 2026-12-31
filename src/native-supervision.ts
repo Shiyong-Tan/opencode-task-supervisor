@@ -221,10 +221,15 @@ export class NativeSupervision {
     const afterBaseline=!!latest&&latest!==invocation.baselineId;
     const uncertainProcess=invocation.commands?.some(c=>!c.stopped)&&this.supervisor.processEvidence?.(task)?.pending!==true;
     if(uncertainProcess){snapshot.process='unknown';snapshot.processReviewNeeded=true;}
-    if(invocation.submission!=='accepted'||!afterBaseline||uncertainProcess||jobs.some(j=>j.status==='running')||own.some(j=>j.status==='running')){
+    // A persistent service can outlive a normal reply. It never proves a stopped
+    // process tree and must not authorize cancellation recovery or a retry.
+    const running=jobs.filter(j=>j.status==='running');
+    if(running.length)snapshot.executionStopConfirmed=false;
+    const blocking=running.some(j=>j.kind!=='shell'||j.persistent!==true);
+    if(invocation.submission!=='accepted'||!afterBaseline||uncertainProcess||blocking||own.some(j=>j.status==='running')){
       snapshot.terminal=undefined;snapshot.result=undefined;snapshot.executionStopConfirmed=false;
       delete snapshot.interruption;
-    }else if(latest!==snapshot.interruption?.messageId||invocation.commands?.some(c=>!c.stopped)){
+    }else if(running.length||latest!==snapshot.interruption?.messageId||invocation.commands?.some(c=>!c.stopped)){
       delete snapshot.interruption;
     }
   }

@@ -578,3 +578,33 @@ test('a new assistant error supersedes a queued stall without forwarding raw err
     assert.equal(f.supervisor.status(t.taskId,'ses_parent').interruptedShell,false);
   }finally{await f.close();}
 });
+
+test('persistent services allow a normal answer only after all blocking jobs finish',async()=>{
+  const f=await fixture();try{
+    const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);
+    const service:NativeJob={id:'job_service',kind:'shell',persistent:true,sessionID:'ses_child',status:'running',started:1};
+    f.legacyApi.snapshots.set('ses_child',snapshot('ses_child',{status:'idle',terminal:'completed',messageIds:['msg_done'],result:{messageId:'msg_done',text:'Ready',outcome:'completed'}}));
+    for(const kind of ['shell','codemode','video','future']){
+      f.nativeApi.jobRows=[service,{...service,id:'job_work',kind,persistent:kind!=='shell'}];
+      await f.supervisor.observe(t.taskId,'ses_parent');
+      assert.equal(f.supervisor.status(t.taskId,'ses_parent').phase,'active',kind);
+    }
+    f.nativeApi.jobRows=[service];
+    await f.supervisor.observe(t.taskId,'ses_parent');
+    assert.equal(f.supervisor.status(t.taskId,'ses_parent').phase,'terminal');
+  }finally{await f.close();}
+});
+
+test('a persistent shell cannot certify process termination after cancellation',async()=>{
+  const f=await fixture();try{
+    const t=await f.native.prepare(input,f.ctx);await f.native.bind(t,'ses_child',f.ctx.signal);await f.native.finish(t.taskId,true);
+    f.nativeApi.jobRows=[{id:'job_service',kind:'shell',persistent:true,sessionID:'ses_child',status:'running',started:1}];
+    await f.native.cancel('ses_parent',t.taskId);
+    f.legacyApi.snapshots.set('ses_child',snapshot('ses_child',{status:'idle',terminal:'failed',executionStopConfirmed:true,messageIds:['msg_stopped']}));
+    await f.supervisor.observe(t.taskId,'ses_parent');
+    assert.equal(f.supervisor.status(t.taskId,'ses_parent').health,'cancel_unknown');
+    f.nativeApi.jobRows=[];
+    await f.supervisor.observe(t.taskId,'ses_parent');
+    assert.equal(f.supervisor.status(t.taskId,'ses_parent').phase,'terminal');
+  }finally{await f.close();}
+});
