@@ -1,7 +1,7 @@
 import { V2ObservationApi, V2ResponseBoundError } from './v2-observation-api.ts';
 const object=(v:unknown):Record<string,unknown>=>{if(!v||typeof v!=='object'||Array.isArray(v))throw Error('Invalid native task response');return v as Record<string,unknown>;};
 const session=(v:string)=>{if(!/^ses_[A-Za-z0-9_-]{1,160}$/.test(v))throw Error('Invalid native task session');return encodeURIComponent(v);};
-export interface NativeJob { id:string; kind:string; sessionID:string; childSessionID?:string; status:'running'|'completed'|'error'|'cancelled'; started:number }
+export interface NativeJob { id:string; kind:string; sessionID:string; childSessionID?:string; persistent?:boolean; status:'running'|'completed'|'error'|'cancelled'; started:number }
 export class NativeTaskApi extends V2ObservationApi {
   async cancelTaskInputs(child:string,parent:string,root:string):Promise<{cancelledIds:string[];retainedIds:string[]}>{
     const current=await this.session(child);if(current.parentID!==parent)throw Error('Native cancellation child ancestry mismatch');
@@ -53,9 +53,14 @@ export class NativeTaskApi extends V2ObservationApi {
     const response=object(await this.read(`/api/experimental/job?${q}`,signal));
     if(!Array.isArray(response.data)||response.data.length>256)throw Error('Native job bound');
     return response.data.map(v=>{const j=object(v),time=object(j.time);
-      if(typeof j.id!=='string'||typeof j.sessionID!=='string'||!['shell','subagent','image'].includes(String(j.kind))||!['running','completed','error','cancelled'].includes(String(j.status))||typeof time.started!=='number'||!Number.isFinite(time.started)||
-        (j.kind==='subagent'&&typeof j.childSessionID!=='string'))throw Error('Unknown native job schema');
-      return {id:j.id,kind:j.kind,sessionID:j.sessionID,...(typeof j.childSessionID==='string'?{childSessionID:j.childSessionID}:{}),status:j.status,started:time.started} as NativeJob;
+      if(typeof j.id!=='string'||typeof j.sessionID!=='string'||!j.id||!j.sessionID||
+        // Validate the common envelope, including future job types. Unknown running jobs still block.
+        typeof j.kind!=='string'||!/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(j.kind)||
+        typeof j.status!=='string'||!['running','completed','error','cancelled'].includes(j.status)||typeof time.started!=='number'||!Number.isFinite(time.started)||
+        (j.kind==='subagent'&&(typeof j.childSessionID!=='string'||!j.childSessionID)))throw Error('Unknown native job schema');
+      return {id:j.id,kind:j.kind,sessionID:j.sessionID,
+        ...(j.kind==='shell'&&typeof j.persistent==='boolean'?{persistent:j.persistent}:{}),
+        ...(j.kind==='subagent'&&typeof j.childSessionID==='string'?{childSessionID:j.childSessionID}:{}),status:j.status,started:time.started} as NativeJob;
     });
   }
   async probe(signal=AbortSignal.timeout(5000)){
